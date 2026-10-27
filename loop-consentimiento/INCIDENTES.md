@@ -68,3 +68,13 @@ base de datos (sin RLS). No se imprime el valor en este archivo. Ver el detalle 
 `loop-docs/DECISIONS.md` (rama `docs/actualizacion`) `DOC-07`. **Esto es un hallazgo de seguridad
 independiente y más grave que este incidente de despliegue; requiere rotar la clave y decisión de
 la persona responsable, fuera del alcance de esta bitácora.**
+
+**Seguimiento 2026-10-27 — plan de rotación de la clave filtrada:** la persona responsable confirmó
+que el proyecto ya usa el sistema nuevo de claves de Supabase (`sb_publishable_...`/`sb_secret_...`)
+y que no se puede invalidar solo la `service_role` legacy sin invalidar también la `anon` legacy que
+usa hoy `frontend/.env`. Búsqueda en el código confirmó que la migración a las claves nuevas toca
+cuatro lugares, no solo el frontend — detalle completo en
+`loop-consentimiento/PLAN_RELEASE_COMPLETO.md` sección 0 ("Plan de rotación"). Decisión: separar la
+demo (`/informacion`, paso 7 del runbook, con la `anon` key legacy actual — sigue siendo válida y no
+empeora la exposición ya existente desde septiembre) de la migración completa de claves (pendiente,
+sin fecha fijada, para no apurarla bajo presión de una demo).

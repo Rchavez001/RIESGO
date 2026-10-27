@@ -84,6 +84,33 @@ real es, por el claim `role` de su JWT, una clave **`service_role`**, no `anon` 
 el bundle público del frontend. Requiere rotación de la clave antes del paso 7 de este runbook;
 decisión de la persona responsable, fuera de lo que este documento puede resolver por sí solo.
 
+**Plan de rotación (2026-10-27) — pendiente, no bloquea el paso 7 de abajo.** El proyecto ya tiene
+el sistema nuevo de claves de Supabase (`sb_publishable_...`/`sb_secret_...`); las claves legacy
+viven en la pestaña "Legacy anon, service_role API keys" y no se puede regenerar solo la
+`service_role` ahí — cualquiera de las dos formas de invalidar la clave filtrada (desactivar legacy,
+o rotar el JWT secret legacy) invalida **también** la `anon` key legacy que usa hoy
+`frontend/.env`. La persona responsable decidió: **separar esto del despliegue del paso 7** — la
+demo se despliega con la `anon` key legacy actual (sigue siendo válida; no empeora la exposición de
+la `service_role`, que ya lleva filtrada desde septiembre), y la migración completa a las claves
+nuevas se hace después, sin la presión de la demo.
+
+Cuando se haga esa migración (Opción A: claves nuevas, recomendada sobre la Opción B de rotar el
+JWT legacy porque esa cierra sesión de todos los usuarios), hace falta actualizar **estos cuatro
+lugares antes de desactivar las claves legacy**, no solo el frontend (confirmado por búsqueda en el
+código, 2026-10-27):
+- `frontend/.env` y el build de producción (`REACT_APP_SUPABASE_ANON_KEY`) → nueva `sb_publishable_...`.
+- `central-admin-app` (servicio Cloud Run `cyberdojo-admin`), variables de entorno
+  `SUPABASE_ANON_KEY` y `SUPABASE_SERVICE_ROLE_KEY` (`central-admin-app/server.js` líneas 12 y 15)
+  → nuevas `sb_publishable_...`/`sb_secret_...`.
+- Secretos del proyecto Supabase para las Edge Functions: `SUPABASE_ANON_KEY` (usada por
+  `supabase/functions/_shared/auth-guard.ts`) y `SUPABASE_SERVICE_ROLE_KEY` (usada por ~20 Edge
+  Functions vía helpers compartidos: `_shared/rate-limit.ts`, `_shared/security-events.ts`,
+  `_shared/news-agent-core.ts`, y directamente en `admin-consent`, `submit-consent`,
+  `update-my-consent`, `request-data-subject-right`, `accept-guest-notice`, entre otras) → nuevas
+  `sb_publishable_...`/`sb_secret_...`.
+Si se desactivan las claves legacy sin actualizar los cuatro, se cae el login, el registro, el panel
+admin y el módulo de consentimiento — no solo el frontend público.
+
 ---
 
 ## 1. `[TÚ]` Elegir ventana y dar de alta a los primeros administradores
@@ -249,14 +276,15 @@ para cualquier agente desde ese incidente.
 Comando confirmado (sección 0 de este documento, `INC-01`, flag verificado contra
 `gcloud help run deploy`):
 ```bash
-gcloud run deploy cyberdojo --source frontend --region us-central1 --allow-unauthenticated \
-  --set-build-env-vars=REACT_APP_SUPABASE_URL=<url>,REACT_APP_SUPABASE_ANON_KEY=<anon-key-correcta>
-# IMPORTANTE: antes de correr esto, rota la clave actual (ver hallazgo en sección 0 / INC-01 — la
-# que se usaba hasta ahora es una clave service_role, no la anon key pública) y usa aquí la anon
-# key real desde el panel de Supabase, Settings → API. Nunca la pegues en este archivo ni en chat.
-# Si frontend/Dockerfile ya está en el código fuente (lo está desde el commit 217140f), Cloud Build
-# lo usa en vez de buildpacks y además puede pedir --clear-base-image la primera vez que se cambia
-# de buildpacks a Dockerfile (mensaje de error explícito de gcloud si hace falta).
+gcloud run deploy cyberdojo --source frontend --region us-central1 --allow-unauthenticated --clear-base-image \
+  --set-build-env-vars=REACT_APP_SUPABASE_URL=<url>,REACT_APP_SUPABASE_ANON_KEY=<anon-key-legacy-de-tu-.env>
+# Decisión 2026-10-27: usa la anon key LEGACY (la de frontend/.env en tu equipo, confirmado que su
+# role es "anon", no "service_role" — el valor incorrecto estaba solo en el despliegue anterior).
+# Sigue siendo válida mientras no desactives las claves legacy. No la rotes todavía: ver el "Plan
+# de rotación" de la sección 0 — es una migración aparte, a las claves nuevas, que toca 4 lugares
+# (frontend, central-admin-app x2, secretos de Edge Functions x2), no solo este deploy.
+# --clear-base-image: lo pide gcloud la primera vez que un servicio pasa de buildpacks a Dockerfile
+# (frontend/Dockerfile existe desde el commit 217140f).
 ```
 **Verificar después:** abrir la URL pública; `/registro` carga `RegisterScreen`; la landing
 cinematográfica y "Probar sin cuenta" siguen funcionando (si el modo invitado NO entra en este
