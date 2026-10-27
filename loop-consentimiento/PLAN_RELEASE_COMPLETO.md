@@ -52,24 +52,37 @@ supabase secrets set LOOKUP_HMAC_KEY_B64="<valor generado>" --project-ref wbbcji
 ```
 **Verificar después:** `supabase secrets list --project-ref wbbcjiqzbzswxsmwjqlw` debe listar `LOOKUP_HMAC_KEY_B64` (sin mostrar el valor). **Revertir:** `supabase secrets unset LOOKUP_HMAC_KEY_B64 --project-ref wbbcjiqzbzswxsmwjqlw` — seguro mientras ninguna función que la lea esté desplegada todavía (si ya lo está, desplegarla da error en cualquier escritura de evidencia; no se pierden datos, pero el módulo deja de poder escribir hasta restaurar la clave).
 
-### Dato que necesito de ti sobre el despliegue del frontend/panel
+### Dato que ya se confirmó (2026-10-27) sobre el despliegue del frontend/panel
 
-No puedo confirmar desde el código cómo se despliega **hoy realmente** `cyberdojo` (frontend) en
-Cloud Run: `GUIA_LEVANTAMIENTO_PROYECTO.md` documenta que no hay `Dockerfile` y que el despliegue usa
-buildpacks (`gcloud run deploy --source .` detecta `"gcp-build": "npm run build"` en
-`frontend/package.json`), **pero hoy existe `frontend/Dockerfile`** (añadido después, según
-`PROGRESS.md`/`TASKS.md` REPO-UNIF, copiado desde `CyberDojo.git`). Si Cloud Build ve un `Dockerfile`
-en el directorio fuente, **lo usa en vez de buildpacks** — y ese `Dockerfile` espera
-`REACT_APP_SUPABASE_URL`/`REACT_APP_SUPABASE_ANON_KEY` como `--build-arg`, que el comando documentado
-(`gcloud run deploy cyberdojo --source frontend --region us-central1 --allow-unauthenticated`) **no
-pasa**. Antes del paso 7 de este runbook necesito que confirmes:
-1. ¿El despliegue real de `cyberdojo`/`cyberdojo-admin` hoy usa ese `Dockerfile` o sigue en buildpacks? (`gcloud run services describe cyberdojo --region us-central1 --format='value(status.latestCreatedRevisionName)'` y revisar el build en Cloud Build History puede confirmarlo.)
-2. Si usa el `Dockerfile`: ¿de dónde toma hoy los valores de `REACT_APP_SUPABASE_URL`/`REACT_APP_SUPABASE_ANON_KEY`? (¿un trigger de Cloud Build con sustituciones, un comando manual con `--build-arg` que no está en el repo, otra cosa?)
-3. ¿Existe algún trigger de Cloud Build/CI conectado a una rama, o todos los despliegues son manuales como dice `ARQUITECTURA_CYBER_DOJO.md`?
-4. Nombre exacto del servicio, región y el dominio/URL pública actual (para las pruebas de humo del paso 11).
+**Resuelto con evidencia de solo lectura (`gcloud run revisions describe`, `gcloud builds
+describe`), tras el incidente de despliegue `INC-01` documentado en
+`loop-consentimiento/INCIDENTES.md`** — ya no es una pregunta abierta:
 
-Mientras no confirmes esto, el paso 7 de este runbook usa el comando **documentado** (puede no ser
-exacto si el `Dockerfile` cambió el comportamiento sin actualizar la guía).
+1. Antes del 2026-10-26, la revisión que servía producción (`cyberdojo-00087-k2z`, creada
+   2026-09-26, **anterior** al commit `217140f`/2026-09-28 que añadió `frontend/Dockerfile`) se
+   construyó por **buildpacks**. Desde que existe `frontend/Dockerfile` en el código fuente, Cloud
+   Build lo usa en vez de buildpacks para cualquier despliegue nuevo (confirmado: así ocurrió en
+   `INC-01`).
+2. Con buildpacks, `REACT_APP_SUPABASE_URL`/`REACT_APP_SUPABASE_ANON_KEY` llegaban como
+   **sustituciones de Cloud Build** (`_REACT_APP_SUPABASE_URL`/`_REACT_APP_SUPABASE_ANON_KEY`), que
+   el builder las mapea automáticamente por nombre — es decir, el despliegue manual original
+   **sí pasaba** `--set-build-env-vars=REACT_APP_SUPABASE_URL=...,REACT_APP_SUPABASE_ANON_KEY=...`,
+   simplemente nunca se documentó en este repo. Con `Dockerfile` (`ARG`/`ENV` en vez de
+   sustituciones de buildpacks), **el mismo flag `--set-build-env-vars` sigue siendo el correcto** —
+   confirmado contra `gcloud help run deploy` — y es obligatorio pasarlo, o el build produce un
+   bundle sin esas variables (exactamente lo que causó `INC-01`).
+3. No se encontró evidencia de un trigger de Cloud Build/CI conectado a una rama — los despliegues
+   verificados (incluido `INC-01`) fueron manuales, consistente con `ARQUITECTURA_CYBER_DOJO.md`.
+4. Servicio `cyberdojo`, región `us-central1`, proyecto `polar-plate-499719-r1`. URL pública:
+   `https://cyberdojo-61855290194.us-central1.run.app` (hay también una URL alterna
+   `https://cyberdojo-g72fbgw6iq-uc.a.run.app`, misma revisión).
+
+**Hallazgo aparte, más grave, descubierto al investigar esto** (no se repite el valor aquí — ver
+`loop-consentimiento/INCIDENTES.md` `INC-01` y `loop-docs/DECISIONS.md` `DOC-07`, rama
+`docs/actualizacion`): el valor que se pasaba como `REACT_APP_SUPABASE_ANON_KEY` en el despliegue
+real es, por el claim `role` de su JWT, una clave **`service_role`**, no `anon` — queda embebida en
+el bundle público del frontend. Requiere rotación de la clave antes del paso 7 de este runbook;
+decisión de la persona responsable, fuera de lo que este documento puede resolver por sí solo.
 
 ---
 
@@ -228,14 +241,22 @@ comportan según `MANUAL_ADMINISTRADOR.md` sección 14.
 
 ## 7. `[TÚ]` Desplegar el frontend (`cyberdojo`)
 
-**Depende de las respuestas de la sección 0** ("Dato que necesito de ti..."). Comando documentado,
-a confirmar o corregir con lo que respondas:
+**Esto lo ejecutas tú, nunca un agente** — ver `loop-consentimiento/INCIDENTES.md` `INC-01`: un
+despliegue de este mismo comando sin `--set-build-env-vars` tumbó producción ~2 minutos el
+2026-10-26. `.claude/settings.json` (y el global) deniegan `gcloud run deploy`/`update-traffic`
+para cualquier agente desde ese incidente.
+
+Comando confirmado (sección 0 de este documento, `INC-01`, flag verificado contra
+`gcloud help run deploy`):
 ```bash
-gcloud run deploy cyberdojo --source frontend --region us-central1 --allow-unauthenticated
-# Si el Dockerfile está en uso y antes no se pasaban --build-arg, probablemente haga falta:
-#   --build-arg REACT_APP_SUPABASE_URL=<url> --build-arg REACT_APP_SUPABASE_ANON_KEY=<anon-key>
-# (ninguno de los dos es secreto: REACT_APP_SUPABASE_ANON_KEY ya es pública por diseño de Supabase;
-# aun así, no se pegan aquí — los tienes en el panel de Supabase, Settings → API).
+gcloud run deploy cyberdojo --source frontend --region us-central1 --allow-unauthenticated \
+  --set-build-env-vars=REACT_APP_SUPABASE_URL=<url>,REACT_APP_SUPABASE_ANON_KEY=<anon-key-correcta>
+# IMPORTANTE: antes de correr esto, rota la clave actual (ver hallazgo en sección 0 / INC-01 — la
+# que se usaba hasta ahora es una clave service_role, no la anon key pública) y usa aquí la anon
+# key real desde el panel de Supabase, Settings → API. Nunca la pegues en este archivo ni en chat.
+# Si frontend/Dockerfile ya está en el código fuente (lo está desde el commit 217140f), Cloud Build
+# lo usa en vez de buildpacks y además puede pedir --clear-base-image la primera vez que se cambia
+# de buildpacks a Dockerfile (mensaje de error explícito de gcloud si hace falta).
 ```
 **Verificar después:** abrir la URL pública; `/registro` carga `RegisterScreen`; la landing
 cinematográfica y "Probar sin cuenta" siguen funcionando (si el modo invitado NO entra en este

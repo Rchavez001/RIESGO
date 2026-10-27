@@ -109,6 +109,14 @@
       "Bash(*supabase migration repair*)",
       "Bash(*supabase projects*)",
       "Bash(*run-loop.sh*)",
+      "Bash(*gcloud run deploy*)",
+      "Bash(*gcloud run services update*)",
+      "Bash(*gcloud run services update-traffic*)",
+      "Bash(*gcloud builds submit*)",
+      "Bash(*gcloud run services delete*)",
+      "Bash(*gcloud run revisions delete*)",
+      "Bash(*gcloud secrets*)",
+      "Bash(*gcloud projects*)",
       "PowerShell(git gc:*)",
       "PowerShell(git reflog:*)",
       "PowerShell(git prune:*)",
@@ -136,7 +144,15 @@
       "PowerShell(*supabase link*)",
       "PowerShell(*supabase migration repair*)",
       "PowerShell(*supabase projects*)",
-      "PowerShell(*run-loop.sh*)"
+      "PowerShell(*run-loop.sh*)",
+      "PowerShell(*gcloud run deploy*)",
+      "PowerShell(*gcloud run services update*)",
+      "PowerShell(*gcloud run services update-traffic*)",
+      "PowerShell(*gcloud builds submit*)",
+      "PowerShell(*gcloud run services delete*)",
+      "PowerShell(*gcloud run revisions delete*)",
+      "PowerShell(*gcloud secrets*)",
+      "PowerShell(*gcloud projects*)"
     ]
   }
 }
