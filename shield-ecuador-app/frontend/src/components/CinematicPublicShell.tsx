@@ -34,7 +34,7 @@ export function CinematicPublicShell({ children }: { children: React.ReactNode }
     {guestNoticeOpen && <GuestNoticeModal onConfirm={() => void confirmGuestNotice()} onClose={() => setGuestNoticeOpen(false)} loading={guestLoading} />}
     <a className="cinema-skip" href="#contenido">Ir al contenido</a>
     <header className="cinema-header"><Link className="cinema-brand" to="/"><span>道</span><div>ciberDojo<small>EL ARTE DE PROTEGERTE</small></div></Link>
-      <nav aria-label="Navegación principal"><NavLink to="/" end>Inicio</NavLink><NavLink to="/personajes">Personajes</NavLink><NavLink to="/dojos" onClick={handleTryWithoutAccount}>Probar el dojo</NavLink></nav>
+      <nav aria-label="Navegación principal"><NavLink to="/" end>Inicio</NavLink><NavLink to="/personajes">Personajes</NavLink><NavLink to="/dojos" onClick={handleTryWithoutAccount}>Probar el dojo</NavLink><NavLink to="/informacion">Información</NavLink></nav>
       <Link className="cinema-login" to={user && !isGuest ? '/dashboard' : isGuest ? '/registro' : '/login'}>{user && !isGuest ? 'Mi entrenamiento' : isGuest ? 'Regístrate' : 'Ingresar'} ↗</Link></header>
     <main id="contenido" tabIndex={-1}>{children}</main>
     <footer className="cinema-footer"><Link className="cinema-brand" to="/">道 ciberDojo</Link><p>La seguridad se aprende. Un paso a la vez.</p><Link to="/personajes/doggoteka">Conoce a DoggoTeka ↗</Link></footer>

@@ -5,6 +5,7 @@ import { Loader } from 'lucide-react'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { LandingPage } from './screens/CinematicLandingPage'
 import { CharactersPage } from './screens/CharactersPage'
+import { InformationPage } from './screens/InformationPage'
 import { LoginScreen } from './screens/LoginScreen'
 import { RegisterScreen } from './screens/RegisterScreen'
 import { DashboardScreen } from './screens/CinematicDashboardScreen'
@@ -152,6 +153,7 @@ function AppRoutes() {
         <Route path="/" element={<PageTransition><LandingPage /></PageTransition>} />
         <Route path="/personajes" element={<PageTransition><CharactersPage /></PageTransition>} />
         <Route path="/personajes/:id" element={<PageTransition><CharactersPage /></PageTransition>} />
+        <Route path="/informacion" element={<PageTransition><InformationPage /></PageTransition>} />
         <Route path="/practica" element={<Navigate to="/dojos" replace />} />
         <Route path="/login" element={<PageTransition><LoginScreen /></PageTransition>} />
         <Route path="/registro" element={<PageTransition><RegisterScreen /></PageTransition>} />
