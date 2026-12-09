@@ -1,10 +1,13 @@
 import React from 'react'
 import { render, waitFor } from '@testing-library/react'
+import { AuthProvider, useAuth } from './AuthContext'
 
 const mockSignInWithPassword = jest.fn()
 const mockSignInWithOtp = jest.fn()
 const mockVerifyOtp = jest.fn()
 const mockInvoke = jest.fn()
+const mockSignInAnonymously = jest.fn()
+const mockSignOut = jest.fn()
 const mockGetSession = jest.fn().mockResolvedValue({ data: { session: null } })
 const mockOnAuthStateChange = jest.fn().mockReturnValue({ data: { subscription: { unsubscribe: jest.fn() } } })
 
@@ -16,12 +19,13 @@ jest.mock('../lib/supabase', () => ({
       signInWithPassword: (...args: unknown[]) => mockSignInWithPassword(...args),
       signInWithOtp: (...args: unknown[]) => mockSignInWithOtp(...args),
       verifyOtp: (...args: unknown[]) => mockVerifyOtp(...args),
+      signInAnonymously: (...args: unknown[]) => mockSignInAnonymously(...args),
+      signOut: (...args: unknown[]) => mockSignOut(...args),
     },
     functions: { invoke: (...args: unknown[]) => mockInvoke(...args) },
   },
 }))
 
-import { AuthProvider, useAuth } from './AuthContext'
 
 // Minimal consumer so we can drive AuthContext's methods through real
 // component rendering, matching this project's existing test style
@@ -32,7 +36,7 @@ function TestConsumer({ onReady }: { onReady: (ctx: ReturnType<typeof useAuth>) 
   return null
 }
 
-function renderAuth() {
+function mountAuth() {
   let ctx: ReturnType<typeof useAuth> | null = null
   render(
     <AuthProvider>
@@ -51,7 +55,7 @@ beforeEach(() => {
 test('signIn calls signInWithPassword with the given credentials', async () => {
   mockSignInWithPassword.mockResolvedValue({ error: null })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   await getCtx().signIn('usuario@empresa.com', 'MiClaveSegura1')
@@ -62,7 +66,7 @@ test('signIn calls signInWithPassword with the given credentials', async () => {
 test('signIn surfaces invalid credentials as a thrown error', async () => {
   mockSignInWithPassword.mockResolvedValue({ error: new Error('Invalid login credentials') })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   await expect(getCtx().signIn('usuario@empresa.com', 'incorrecta')).rejects.toThrow(/invalid login/i)
@@ -72,7 +76,7 @@ test('signUp sends the real password to secure-register-user, then signs in with
   mockInvoke.mockResolvedValue({ data: { user_id: 'user-1', status: 'created' }, error: null })
   mockSignInWithPassword.mockResolvedValue({ error: null })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   const consentNotice = {
@@ -108,7 +112,7 @@ test('signUp: un 409 notice_changed llega como error con .code y el mensaje legi
     error: { message: 'Edge Function returned a non-2xx status code', context: { json: async () => ({ error: 'notice_changed', message: 'El aviso cambió.' }) } },
   })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   const consent = { document_id: 'doc-1', rendered_sha256: 'abc', settings_version: 1, decisions: [] }
@@ -120,7 +124,7 @@ test('signUp: un 409 notice_changed llega como error con .code y el mensaje legi
 test('sendLoginCode never creates a new user (existing-account login only)', async () => {
   mockSignInWithOtp.mockResolvedValue({ error: null })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   await getCtx().sendLoginCode('Existente@Empresa.com')
@@ -134,7 +138,7 @@ test('sendLoginCode never creates a new user (existing-account login only)', asy
 test('verifyCode calls verifyOtp with the typed 6-digit code', async () => {
   mockVerifyOtp.mockResolvedValue({ error: null })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   await getCtx().verifyCode('usuario@empresa.com', '123456')
@@ -149,8 +153,45 @@ test('verifyCode calls verifyOtp with the typed 6-digit code', async () => {
 test('verifyCode surfaces a rejected/expired code as a thrown error', async () => {
   mockVerifyOtp.mockResolvedValue({ error: new Error('Token has expired or is invalid') })
 
-  const getCtx = renderAuth()
+  const getCtx = mountAuth()
   await waitFor(() => expect(getCtx()).toBeTruthy())
 
   await expect(getCtx().verifyCode('usuario@empresa.com', '000000')).rejects.toThrow(/expired|invalid/i)
+})
+
+// T19b Paso 2B (D-12 opción B, D-16 opción A): continueAsGuest ya no es solo signInAnonymously.
+test('continueAsGuest: crea la sesión anónima y registra la evidencia del aviso breve (accept-guest-notice)', async () => {
+  mockSignInAnonymously.mockResolvedValue({ error: null })
+  mockInvoke.mockResolvedValue({ data: { purpose_code: 'invitado_basico' }, error: null })
+
+  const getCtx = mountAuth()
+  await waitFor(() => expect(getCtx()).toBeTruthy())
+
+  await getCtx().continueAsGuest()
+
+  expect(mockSignInAnonymously).toHaveBeenCalledTimes(1)
+  expect(mockInvoke).toHaveBeenCalledWith('accept-guest-notice', { method: 'POST' })
+  expect(mockSignOut).not.toHaveBeenCalled()
+})
+
+test('continueAsGuest: si falla signInAnonymously, nunca llama a accept-guest-notice', async () => {
+  mockSignInAnonymously.mockResolvedValue({ error: new Error('red caída') })
+
+  const getCtx = mountAuth()
+  await waitFor(() => expect(getCtx()).toBeTruthy())
+
+  await expect(getCtx().continueAsGuest()).rejects.toThrow(/red caída/i)
+  expect(mockInvoke).not.toHaveBeenCalled()
+})
+
+test('continueAsGuest: si accept-guest-notice falla, deshace la sesión anónima (signOut) y relanza el error', async () => {
+  mockSignInAnonymously.mockResolvedValue({ error: null })
+  mockInvoke.mockResolvedValue({ data: null, error: new Error('rate_limited') })
+  mockSignOut.mockResolvedValue({ error: null })
+
+  const getCtx = mountAuth()
+  await waitFor(() => expect(getCtx()).toBeTruthy())
+
+  await expect(getCtx().continueAsGuest()).rejects.toThrow(/rate_limited/i)
+  expect(mockSignOut).toHaveBeenCalledTimes(1)
 })

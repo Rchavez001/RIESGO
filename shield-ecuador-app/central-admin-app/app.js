@@ -95,6 +95,7 @@ function init() {
   bindDelegatedActions();
   bindReportChartControls();
   bindActions();
+  bindPrivacy();
   renderAll();
   void loadOverviewMetrics();
   void loadDojoStats();
@@ -237,6 +238,9 @@ function bindNavigation() {
       }
       if (button.dataset.panel === "securityCenter") {
         void loadSecurityCenter();
+      }
+      if (button.dataset.panel === "consent" && privacyFlow.token) {
+        void loadConsentDocuments();
       }
     });
   });
@@ -4730,6 +4734,1980 @@ async function publishSecurityKataDraft() {
   } catch (error) {
     $("#secKataStatus").textContent = `Error: ${error.message}`;
   }
+}
+
+// ── Consentimiento informado: acceso individual (T05.b, D-01) ────────────────────────────────────────────────────────
+// El módulo no usa la Basic Auth compartida + service role: cada administrador entra con su cuenta de Supabase Auth y un
+// factor TOTP (aal2), a través de /api/privacy/* (server.js), y admin-consent verifica JWT, TOTP y rol. Los tokens viven
+// SOLO en `privacyFlow` (memoria de esta pestaña): nunca en `state` (que "Guardar borrador" persiste), localStorage ni
+// sessionStorage, y nunca se escriben en el DOM ni en la consola. Recargar la página obliga a entrar de nuevo.
+const privacyFlow = { token: null, email: null, factorId: null, challengeId: null, roles: [] };
+
+const PRIVACY_ERRORS = {
+  forbidden: "Tu cuenta no tiene un rol del módulo de consentimiento. Pide a un administrador del módulo que te lo asigne.",
+  mfa_required: "Falta la verificación en dos pasos. Vuelve a entrar.",
+  missing_token: "La sesión del módulo no es válida. Vuelve a entrar.",
+  invalid_token: "La sesión del módulo no es válida. Vuelve a entrar.",
+  token_expired: "La sesión del módulo caducó. Vuelve a entrar.",
+  anonymous_session: "Las sesiones de invitado no pueden administrar el módulo.",
+};
+
+// T21.b: pestaña "Versiones" (REQ-13 a, b). `consentDocs` vive solo en memoria de esta pestaña, igual que
+// `privacyFlow`: no es secreto, pero no hace falta persistirlo en `state`/localStorage.
+let consentDocs = [];
+// T21.c.1: solo editor/admin ven "Editar" (mismo candado que "Crear borrador desde vigente"); se recalcula
+// en `privacyVerify` junto con `#consentDraftForm.hidden`, nunca se infiere del DOM.
+let consentDocsCanEdit = false;
+// T22.b/T22.c: "Publicar" y "Retirar borrador" exigen `privacy_admin` (ADMIN_ONLY, admin-consent/
+// handler.ts) — más restrictivo que "Editar"/"Comparar" (EDITOR_ROLES, que también aceptan
+// `privacy_editor`). Mismo candado para ambas acciones: no hace falta una bandera separada. Se
+// recalcula en `privacyVerify`, igual que `consentDocsCanEdit`.
+let consentDocsCanPublish = false;
+
+const CONSENT_DOC_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Revisa los datos del formulario: la versión es obligatoria.",
+  bootstrap_requires_title_content_purposes: "Todavía no hay ninguna versión publicada: la primera versión necesita el editor Markdown (pendiente, T21.c.3).",
+  not_found: "El borrador ya no existe. Actualiza la lista.",
+  not_draft: "Esa versión ya no es un borrador; no se puede editar.",
+  concurrent_modification: "Alguien más editó este borrador mientras tanto. Cierra y vuelve a abrirlo para ver la versión actual.",
+  empty_patch: "No hay cambios que guardar.",
+  settings_unavailable: "No se pudo generar la vista previa (configuración no disponible). El guardado sí se hizo.",
+};
+
+function consentDocErrorMessage(code) {
+  return CONSENT_DOC_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+// T22.b: códigos de error propios de "Publicar" cuyo significado en `CONSENT_DOC_ERRORS` no aplica aquí
+// (p. ej. `settings_unavailable` ahí dice "el guardado sí se hizo", falso en este flujo: si falla, no se
+// publicó nada) o que ningún otro flujo del editor usa (`reason_required`, `four_eyes_required`,
+// `notice_invalid`). Cualquier otro código cae en `consentDocErrorMessage`.
+const CONSENT_PUBLISH_ERRORS = {
+  reason_required: "El motivo es obligatorio.",
+  four_eyes_required: "No puedes publicar un borrador que tú mismo editaste en último lugar: debe publicarlo otra persona con el rol (cuatro ojos).",
+  notice_invalid: "El aviso tiene marcadores sin resolver o desconocidos; corrígelo en el editor antes de publicar.",
+  settings_unavailable: "No se pudo publicar: la configuración del aviso no está disponible. No se publicó nada.",
+  not_draft: "Esa versión ya no es un borrador; no se puede publicar. Actualiza la lista.",
+};
+
+function consentPublishErrorMessage(code) {
+  return CONSENT_PUBLISH_ERRORS[code] || consentDocErrorMessage(code);
+}
+
+// T22.c: códigos propios de "Retirar borrador" cuyo significado en `CONSENT_DOC_ERRORS` no aplica
+// aquí (`reason_required`, igual que en Publicar) o cuyo texto por defecto conviene ser más específico
+// (`not_draft`: aquí dice "no se puede retirar", no "no se puede editar"). Sin "cuatro ojos" ni
+// `notice_invalid`: `retireDraft` (admin-consent/handler.ts) no los comprueba.
+const CONSENT_RETIRE_ERRORS = {
+  reason_required: "El motivo es obligatorio.",
+  not_draft: "Esa versión ya no es un borrador; no se puede retirar. Actualiza la lista.",
+};
+
+function consentRetireErrorMessage(code) {
+  return CONSENT_RETIRE_ERRORS[code] || consentDocErrorMessage(code);
+}
+
+const CONSENT_DOC_STATUS_LABEL = { draft: "Borrador", published: "Publicada", retired: "Retirada" };
+
+function renderConsentDocuments() {
+  const rows = $("#consentDocsRows");
+  if (consentDocs.length === 0) {
+    rows.innerHTML = `<tr><td colspan="7" class="muted">Sin versiones todavía.</td></tr>`;
+    return;
+  }
+  rows.innerHTML = consentDocs.map((doc) => `
+    <tr>
+      <td>${esc(doc.version)}</td>
+      <td>${esc(CONSENT_DOC_STATUS_LABEL[doc.status] || doc.status)}</td>
+      <td>${esc(doc.title)}</td>
+      <td>${Number(doc.acceptance_count || 0).toLocaleString("es-EC")}</td>
+      <td>${doc.published_at ? esc(new Date(doc.published_at).toLocaleString("es-EC")) : "—"}</td>
+      <td>${esc(new Date(doc.created_at).toLocaleString("es-EC"))}</td>
+      <td>${doc.status === "draft" && consentDocsCanEdit ? `<button type="button" class="btn secondary small" data-edit-id="${esc(doc.id)}">Editar</button> <button type="button" class="btn secondary small" data-diff-id="${esc(doc.id)}">Comparar</button>` : ""}${doc.status === "draft" && consentDocsCanPublish ? ` <button type="button" class="btn secondary small" data-publish-id="${esc(doc.id)}">Publicar</button> <button type="button" class="btn secondary small" data-retire-id="${esc(doc.id)}">Retirar</button>` : ""}</td>
+    </tr>
+  `).join("");
+}
+
+async function loadConsentDocuments() {
+  const res = await privacyCall("/fn/admin-consent/documents", { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && Array.isArray(res.data)) {
+    consentDocs = res.data;
+    $("#consentDocsMessage").textContent = "";
+    renderConsentDocuments();
+    return;
+  }
+  // Error: no se sabe cuántas versiones hay realmente, así que la tabla queda vacía (sin el mensaje "Sin
+  // versiones todavía", que afirmaría algo que no se sabe) y solo se muestra el motivo del fallo.
+  consentDocs = [];
+  $("#consentDocsRows").innerHTML = "";
+  $("#consentDocsMessage").textContent = consentDocErrorMessage(res.data?.error);
+}
+
+async function createConsentDraft(event) {
+  event.preventDefault();
+  const version = $("#consentDraftVersion").value.trim();
+  const changeSummary = $("#consentDraftSummary").value.trim();
+  if (!version) { $("#consentDocsMessage").textContent = "Escribe la versión nueva."; return; }
+
+  const res = await privacyCall("/fn/admin-consent/documents", {
+    session: privacyFlow.token,
+    body: { version, ...(changeSummary ? { change_summary: changeSummary } : {}) },
+  });
+  if (res.status !== 201) {
+    $("#consentDocsMessage").textContent = consentDocErrorMessage(res.data?.error);
+    return;
+  }
+  $("#consentDraftVersion").value = "";
+  $("#consentDraftSummary").value = "";
+  $("#consentDocsMessage").textContent = "";
+  await loadConsentDocuments();
+}
+
+// T21.c.1 (REQ-13 b): editor de título/contenido de un borrador, con vista previa vía
+// `GET /documents/:id/preview` (T14, reutiliza `renderConsent`). `consentEditorDocId` vive solo en memoria
+// de esta pestaña, igual que `consentDocs`/`privacyFlow`.
+let consentEditorDocId = null;
+// T21.c.2: `consentEditorSavedSnapshot` guarda el último title/content_md/purposes confirmado por el
+// backend (o los valores iniciales del borrador al abrir el editor); el campo difiere de ese snapshot →
+// hay cambios sin guardar. `consentEditorAutosaveTimer` vive solo en memoria de esta pestaña, igual que el
+// resto. `purposes` ya normalizado por `normalizeConsentPurpose` (T21.c.3), mismo orden de claves que
+// `collectConsentPurposes()` para que la comparación por `JSON.stringify` sea estable.
+let consentEditorSavedSnapshot = null;
+let consentEditorAutosaveTimer = null;
+const CONSENT_AUTOSAVE_DEBOUNCE_MS = 1500;
+
+// T21.c.3 (REQ-03): forma estable de una finalidad para comparar snapshot vs. DOM y para poblar una fila
+// nueva. `description` nunca queda `undefined` (rompería la comparación `JSON.stringify` entre una
+// finalidad recién creada en memoria y la misma finalidad ya guardada y vuelta a leer del backend).
+// `order` SÍ se deja `undefined` cuando no hay valor: `PurposeSchema.order` es `z.number().optional()`
+// (admin-consent/handler.ts) y rechaza `null` — mandarlo solo cuando el admin escribió un número evita un
+// 400 `invalid_input` al guardar una finalidad nueva sin orden.
+function normalizeConsentPurpose(purpose) {
+  return {
+    code: purpose.code,
+    label: purpose.label,
+    description: purpose.description || "",
+    required: Boolean(purpose.required),
+    order: purpose.order === null || purpose.order === undefined ? undefined : purpose.order,
+  }
+}
+
+function consentEditorIsDirty() {
+  if (!consentEditorSavedSnapshot) return false;
+  return $("#consentEditorTitle").value.trim() !== consentEditorSavedSnapshot.title
+    || $("#consentEditorContent").value !== consentEditorSavedSnapshot.content_md
+    || JSON.stringify(collectConsentPurposes()) !== JSON.stringify(consentEditorSavedSnapshot.purposes);
+}
+
+// T21.c.3: una fila por finalidad. `existing` deshabilita el campo "Código" (inmutable para las
+// finalidades que ya existían en el borrador al abrirlo, o que ya se guardaron con éxito en esta misma
+// sesión — ver `lockConsentPurposeCodes`); las filas nuevas (botón "Agregar finalidad") lo dejan editable
+// hasta el primer guardado. El resto de campos siempre es editable, exista o no la finalidad todavía.
+function createConsentPurposeRow(purpose, existing) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `
+    <td><input type="text" class="purpose-code" maxlength="100" /></td>
+    <td><input type="text" class="purpose-label" maxlength="300" /></td>
+    <td><input type="text" class="purpose-description" maxlength="2000" /></td>
+    <td><input type="checkbox" class="purpose-required" /></td>
+    <td><input type="number" class="purpose-order" /></td>
+    <td><button type="button" class="btn secondary small purpose-remove">Quitar</button></td>
+  `;
+  tr.querySelector(".purpose-code").value = purpose.code;
+  tr.querySelector(".purpose-code").disabled = existing;
+  tr.querySelector(".purpose-label").value = purpose.label;
+  tr.querySelector(".purpose-description").value = purpose.description || "";
+  tr.querySelector(".purpose-required").checked = Boolean(purpose.required);
+  tr.querySelector(".purpose-order").value = purpose.order ?? "";
+  return tr;
+}
+
+function renderConsentPurposeRows(purposes) {
+  const tbody = $("#consentPurposesRows");
+  tbody.innerHTML = "";
+  for (const purpose of purposes) tbody.appendChild(createConsentPurposeRow(purpose, true));
+}
+
+// Lee el estado actual del editor de finalidades directamente del DOM (igual que `saveConsentDraft`/
+// `autosaveConsentDraft` leen título/contenido en el momento de guardar, nunca de una copia capturada
+// antes): una fila añadida o quitada mientras un guardado anterior seguía en vuelo no se pierde.
+function collectConsentPurposes() {
+  return [...$("#consentPurposesRows").querySelectorAll("tr")].map((row) => normalizeConsentPurpose({
+    code: row.querySelector(".purpose-code").value.trim(),
+    label: row.querySelector(".purpose-label").value.trim(),
+    description: row.querySelector(".purpose-description").value.trim(),
+    required: row.querySelector(".purpose-required").checked,
+    order: row.querySelector(".purpose-order").value === "" ? undefined : Number(row.querySelector(".purpose-order").value),
+  }))
+}
+
+// Mismo criterio de validación que el backend (`PurposeSchema`/`UpdateDraftSchema`, admin-consent/
+// handler.ts): al menos una finalidad, código y etiqueta no vacíos, códigos sin repetir. Se comprueba en
+// el cliente para no gastar un PATCH en un 400 previsible y para que el autoguardado sepa cuándo callarse
+// (igual que ya hace con título/contenido vacíos).
+function consentPurposesValidationError(purposes) {
+  if (purposes.length === 0) return "Debe existir al menos una finalidad.";
+  const seen = new Set();
+  for (const purpose of purposes) {
+    if (!purpose.code) return "Cada finalidad necesita un código.";
+    if (!purpose.label) return "Cada finalidad necesita una etiqueta.";
+    if (seen.has(purpose.code)) return `El código "${purpose.code}" está repetido.`;
+    seen.add(purpose.code);
+  }
+  return null;
+}
+
+// Tras un guardado con éxito, cualquier finalidad ya persistida queda con el código bloqueado "in situ"
+// (sin reconstruir la tabla): reconstruirla desde la respuesta del backend perdería una fila añadida por
+// el admin mientras ese guardado seguía en vuelo (mismo motivo que `collectConsentPurposes` lee el DOM en
+// el momento de guardar, no una copia).
+function lockConsentPurposeCodes(codes) {
+  const codeSet = new Set(codes);
+  $("#consentPurposesRows").querySelectorAll("tr").forEach((row) => {
+    const codeInput = row.querySelector(".purpose-code");
+    if (codeSet.has(codeInput.value.trim())) codeInput.disabled = true;
+  });
+}
+
+function openConsentDraftEditor(doc) {
+  consentEditorDocId = doc.id;
+  const purposes = (doc.purposes || []).map(normalizeConsentPurpose);
+  consentEditorSavedSnapshot = { title: doc.title, content_md: doc.content_md, purposes };
+  window.clearTimeout(consentEditorAutosaveTimer);
+  $("#consentEditorTitle").value = doc.title;
+  $("#consentEditorContent").value = doc.content_md;
+  $("#consentEditorMessage").textContent = "";
+  $("#consentEditorAutosaveStatus").textContent = "";
+  $("#consentPreview").textContent = "";
+  $("#consentPreviewWarning").hidden = true;
+  $("#consentPreviewWarning").textContent = "";
+  renderConsentPurposeRows(purposes);
+  $("#consentDraftEditor").hidden = false;
+}
+
+function closeConsentDraftEditor() {
+  window.clearTimeout(consentEditorAutosaveTimer);
+  consentEditorDocId = null;
+  consentEditorSavedSnapshot = null;
+  $("#consentDraftEditor").hidden = true;
+  $("#consentEditorTitle").value = "";
+  $("#consentEditorContent").value = "";
+  $("#consentEditorMessage").textContent = "";
+  $("#consentEditorAutosaveStatus").textContent = "";
+  $("#consentPreview").textContent = "";
+  $("#consentPreviewWarning").hidden = true;
+  $("#consentPreviewWarning").textContent = "";
+  $("#consentPurposesRows").innerHTML = "";
+}
+
+// Guarda el candado de "cambios sin guardar" antes de cerrar el editor o de saltar a otro borrador;
+// `closeConsentDraftEditor` en sí (usado también desde `privacyReset`) nunca pregunta, para no dejar un
+// cierre de sesión a medias si el admin cancela el diálogo.
+function closeConsentDraftEditorWithConfirm() {
+  if (consentEditorIsDirty() && !window.confirm("Hay cambios sin guardar que se perderán si cierras. ¿Cerrar igual?")) return;
+  closeConsentDraftEditor();
+}
+
+// El texto que devuelve `renderConsent` deja los marcadores sin resolver/desconocidos literalmente como
+// `{{nombre}}` (_shared/consent-render.ts): no hace falta volver a calcularlos aquí, solo resaltarlos.
+function renderConsentPreviewText(renderedMd) {
+  return esc(renderedMd).replace(/\{\{[^{}]*\}\}/g, (match) => `<mark>${match}</mark>`);
+}
+
+async function loadConsentPreview(docId) {
+  const res = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(docId)}/preview`, { session: privacyFlow.token, method: "GET" });
+  if (res.status !== 200) {
+    $("#consentPreview").textContent = "";
+    $("#consentPreviewWarning").hidden = true;
+    $("#consentEditorMessage").textContent = consentDocErrorMessage(res.data?.error);
+    return;
+  }
+  $("#consentPreview").innerHTML = renderConsentPreviewText(res.data.rendered_md);
+  const pending = [...(res.data.unknown || []), ...(res.data.unresolved || [])];
+  if (pending.length > 0) {
+    $("#consentPreviewWarning").hidden = false;
+    $("#consentPreviewWarning").textContent = `Marcadores sin resolver o desconocidos: ${pending.join(", ")}.`;
+  } else {
+    $("#consentPreviewWarning").hidden = true;
+    $("#consentPreviewWarning").textContent = "";
+  }
+}
+
+// Lógica de guardado compartida entre el envío manual del formulario y el autoguardado (T21.c.2): hace el
+// PATCH, actualiza la fila de la tabla y el snapshot "guardado", y pide la vista previa. Nunca decide por
+// sí sola si el borrador es válido para guardar (eso lo hacen sus dos llamadores, con mensajes distintos).
+// `purposes` (T21.c.3) viaja siempre junto a título/contenido, igual que ya hacían esos dos entre sí.
+async function applyConsentDraftSave(title, contentMd, purposes) {
+  const docId = consentEditorDocId;
+  const res = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(docId)}`, {
+    session: privacyFlow.token,
+    method: "PATCH",
+    body: { title, content_md: contentMd, purposes },
+  });
+  if (res.status !== 200) return { ok: false, data: res.data };
+  const index = consentDocs.findIndex((doc) => doc.id === docId);
+  if (index !== -1) consentDocs[index] = res.data;
+  renderConsentDocuments();
+  consentEditorSavedSnapshot = {
+    title: res.data.title,
+    content_md: res.data.content_md,
+    purposes: (res.data.purposes || []).map(normalizeConsentPurpose),
+  };
+  lockConsentPurposeCodes(consentEditorSavedSnapshot.purposes.map((purpose) => purpose.code));
+  await loadConsentPreview(docId);
+  return { ok: true, data: res.data };
+}
+
+async function saveConsentDraft(event) {
+  event.preventDefault();
+  if (!consentEditorDocId) return;
+  window.clearTimeout(consentEditorAutosaveTimer);
+  const title = $("#consentEditorTitle").value.trim();
+  const contentMd = $("#consentEditorContent").value;
+  const purposes = collectConsentPurposes();
+  if (!title || !contentMd.trim()) { $("#consentEditorMessage").textContent = "El título y el contenido son obligatorios."; return; }
+  const purposesError = consentPurposesValidationError(purposes);
+  if (purposesError) { $("#consentEditorMessage").textContent = purposesError; return; }
+
+  $("#consentEditorMessage").textContent = "";
+  const res = await applyConsentDraftSave(title, contentMd, purposes);
+  if (!res.ok) {
+    $("#consentEditorMessage").textContent = consentDocErrorMessage(res.data?.error);
+    return;
+  }
+  $("#consentEditorAutosaveStatus").textContent = `Guardado a las ${new Date().toLocaleTimeString("es-EC")}.`;
+}
+
+// T21.c.2: cada tecla en título/contenido reprograma el autoguardado (debounce); si el borrador queda
+// limpio (p. ej. el admin deshizo el cambio a mano) no hace falta guardar nada.
+function scheduleConsentAutosave() {
+  window.clearTimeout(consentEditorAutosaveTimer);
+  if (!consentEditorIsDirty()) { $("#consentEditorAutosaveStatus").textContent = ""; return; }
+  $("#consentEditorAutosaveStatus").textContent = "Cambios sin guardar.";
+  consentEditorAutosaveTimer = window.setTimeout(() => { void autosaveConsentDraft(); }, CONSENT_AUTOSAVE_DEBOUNCE_MS);
+}
+
+async function autosaveConsentDraft() {
+  if (!consentEditorDocId || !consentEditorIsDirty()) return;
+  const title = $("#consentEditorTitle").value.trim();
+  const contentMd = $("#consentEditorContent").value;
+  const purposes = collectConsentPurposes();
+  // Mismo requisito que el guardado manual: nunca autoguarda un borrador sin título, sin contenido o con
+  // finalidades inválidas. Se queda marcado "Cambios sin guardar." hasta que el admin lo complete o guarde
+  // a mano.
+  if (!title || !contentMd.trim() || consentPurposesValidationError(purposes)) return;
+  $("#consentEditorAutosaveStatus").textContent = "Guardando cambios…";
+  const res = await applyConsentDraftSave(title, contentMd, purposes);
+  if (!res.ok) {
+    $("#consentEditorAutosaveStatus").textContent = `No se pudo guardar automáticamente: ${consentDocErrorMessage(res.data?.error)}`;
+    return;
+  }
+  $("#consentEditorAutosaveStatus").textContent = `Guardado automáticamente a las ${new Date().toLocaleTimeString("es-EC")}.`;
+}
+
+// T22.a (REQ-13 c): "Comparar" un borrador contra la versión vigente, reutilizando
+// `GET /documents/:id/diff` (T14) sin cambios de backend. `diffLines` es un diff línea a línea clásico por
+// LCS (subsecuencia común más larga): recorre las líneas comunes en orden y, entre dos puntos de anclaje,
+// decide quitar primero y añadir después (mismo criterio en ambas ramas de la decisión, para que el
+// resultado sea determinista) — suficiente para el tamaño de un aviso de consentimiento (REQ-13: máx. 100000
+// caracteres), sin necesitar ninguna librería de diff.
+function diffLines(beforeText, afterText) {
+  const a = beforeText.split("\n");
+  const b = afterText.split("\n");
+  const n = a.length, m = b.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { ops.push({ type: "equal", before: a[i], after: b[j] }); i++; j++; }
+    else if (lcs[i + 1][j] >= lcs[i][j + 1]) { ops.push({ type: "remove", before: a[i] }); i++; }
+    else { ops.push({ type: "add", after: b[j] }); j++; }
+  }
+  while (i < n) { ops.push({ type: "remove", before: a[i] }); i++; }
+  while (j < m) { ops.push({ type: "add", after: b[j] }); j++; }
+  return ops;
+}
+
+// `content_md`/`title` ya son texto; `purposes`/`requires_reconsent` se vuelven texto legible para poder
+// pasar por el mismo `diffLines` (una sola línea cada uno, salvo `purposes`, que sí puede abarcar varias).
+function consentDiffFieldText(value) {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
+}
+
+const CONSENT_DIFF_FIELD_ORDER = ["title", "content_md", "purposes", "requires_reconsent"];
+const CONSENT_DIFF_FIELD_LABELS = { title: "Título", content_md: "Contenido", purposes: "Finalidades", requires_reconsent: "Requiere reconsentimiento" };
+
+function renderConsentDiffField(field, before, after) {
+  const ops = diffLines(consentDiffFieldText(before), consentDiffFieldText(after));
+  const rows = ops.map((op) => {
+    if (op.type === "equal") return `<tr><td>${esc(op.before)}</td><td>${esc(op.after)}</td></tr>`;
+    if (op.type === "remove") return `<tr><td class="diff-removed">${esc(op.before)}</td><td></td></tr>`;
+    return `<tr><td></td><td class="diff-added">${esc(op.after)}</td></tr>`;
+  }).join("");
+  return `
+    <div class="consent-diff-field">
+      <h4>${esc(CONSENT_DIFF_FIELD_LABELS[field] || field)}</h4>
+      <table class="data-table consent-diff-table">
+        <caption class="sr-only">Diferencias de ${esc(CONSENT_DIFF_FIELD_LABELS[field] || field)}</caption>
+        <thead><tr><th>Vigente</th><th>Borrador</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderConsentDiff(diffData) {
+  const container = $("#consentDiffFields");
+  if (!diffData.base) {
+    container.innerHTML = `<p class="muted">No hay ninguna versión publicada todavía: no hay nada con qué comparar.</p>`;
+    return;
+  }
+  const fields = CONSENT_DIFF_FIELD_ORDER.filter((field) => diffData.changes && diffData.changes[field]);
+  if (fields.length === 0) {
+    container.innerHTML = `<p class="muted">Sin diferencias con la versión vigente.</p>`;
+    return;
+  }
+  container.innerHTML = fields.map((field) => renderConsentDiffField(field, diffData.changes[field].before, diffData.changes[field].after)).join("");
+}
+
+async function openConsentDiffView(doc) {
+  $("#consentDiffMessage").textContent = "";
+  $("#consentDiffFields").innerHTML = "";
+  $("#consentDiffView").hidden = false;
+  const res = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(doc.id)}/diff`, { session: privacyFlow.token, method: "GET" });
+  if (res.status !== 200) {
+    $("#consentDiffMessage").textContent = consentDocErrorMessage(res.data?.error);
+    return;
+  }
+  renderConsentDiff(res.data);
+}
+
+function closeConsentDiffView() {
+  $("#consentDiffView").hidden = true;
+  $("#consentDiffMessage").textContent = "";
+  $("#consentDiffFields").innerHTML = "";
+}
+
+// T22.b (REQ-13 d): "Publicar" un borrador (POST …/publish, T14, exige `privacy_admin`).
+// `consentPublishDoc` vive solo en memoria de esta pestaña, igual que `consentEditorDocId`.
+let consentPublishDoc = null;
+
+// Resumen de impacto: nº de aceptaciones de la versión vigente que quedará retirada al publicar — ya
+// disponible como `acceptance_count` en el listado de T21.a, sin necesitar ningún endpoint nuevo.
+function consentPublishImpactText() {
+  const published = consentDocs.find((doc) => doc.status === "published");
+  if (!published) return "No hay ninguna versión publicada todavía: esta será la primera.";
+  const count = Number(published.acceptance_count || 0).toLocaleString("es-EC");
+  return `La versión vigente (v${published.version}) tiene ${count} aceptaciones registradas; al publicar, quedará retirada.`;
+}
+
+function openConsentPublishView(doc) {
+  consentPublishDoc = doc;
+  $("#consentPublishMessage").textContent = "";
+  $("#consentPublishImpact").textContent = consentPublishImpactText();
+  $("#consentPublishRequiresReconsent").checked = Boolean(doc.requires_reconsent);
+  $("#consentPublishReason").value = "";
+  $("#consentPublishConfirmVersion").value = "";
+  $("#consentPublishView").hidden = false;
+}
+
+function closeConsentPublishView() {
+  consentPublishDoc = null;
+  $("#consentPublishView").hidden = true;
+  $("#consentPublishMessage").textContent = "";
+  $("#consentPublishImpact").textContent = "";
+  $("#consentPublishReason").value = "";
+  $("#consentPublishConfirmVersion").value = "";
+}
+
+// Motivo obligatorio; confirmación escribiendo la versión exacta del borrador; si la casilla "requiere
+// reconsentimiento" cambió respecto al valor actual del borrador, viaja antes en un PATCH propio (el mismo
+// que ya acepta T21.c.1/T14) porque `POST …/publish` no admite ese campo en su cuerpo, solo `reason`
+// (ver `ReasonSchema`, admin-consent/handler.ts).
+async function submitConsentPublish(event) {
+  event.preventDefault();
+  const doc = consentPublishDoc;
+  if (!doc) return;
+  const reason = $("#consentPublishReason").value.trim();
+  if (!reason) { $("#consentPublishMessage").textContent = "El motivo es obligatorio."; return; }
+  const confirmVersion = $("#consentPublishConfirmVersion").value.trim();
+  if (confirmVersion !== doc.version) { $("#consentPublishMessage").textContent = `Escribe exactamente "${doc.version}" para confirmar.`; return; }
+  const requiresReconsent = $("#consentPublishRequiresReconsent").checked;
+
+  $("#consentPublishMessage").textContent = "";
+  if (requiresReconsent !== Boolean(doc.requires_reconsent)) {
+    const patchRes = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(doc.id)}`, {
+      session: privacyFlow.token,
+      method: "PATCH",
+      body: { requires_reconsent: requiresReconsent },
+    });
+    if (patchRes.status !== 200) {
+      $("#consentPublishMessage").textContent = consentPublishErrorMessage(patchRes.data?.error);
+      return;
+    }
+    doc.requires_reconsent = requiresReconsent;
+  }
+
+  const res = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(doc.id)}/publish`, {
+    session: privacyFlow.token,
+    body: { reason },
+  });
+  if (res.status !== 200) {
+    $("#consentPublishMessage").textContent = consentPublishErrorMessage(res.data?.error);
+    return;
+  }
+  closeConsentPublishView();
+  await loadConsentDocuments();
+}
+
+// T22.c (REQ-13 d): "Retirar borrador" sin publicarlo (POST …/retire, T14, exige `privacy_admin`).
+// Mismo patrón que Publicar (motivo obligatorio + confirmación escribiendo la versión exacta), sin
+// casilla de reconsentimiento ni resumen de impacto: un borrador retirado nunca tuvo aceptaciones.
+let consentRetireDoc = null;
+
+function openConsentRetireView(doc) {
+  consentRetireDoc = doc;
+  $("#consentRetireMessage").textContent = "";
+  $("#consentRetireReason").value = "";
+  $("#consentRetireConfirmVersion").value = "";
+  $("#consentRetireView").hidden = false;
+}
+
+function closeConsentRetireView() {
+  consentRetireDoc = null;
+  $("#consentRetireView").hidden = true;
+  $("#consentRetireMessage").textContent = "";
+  $("#consentRetireReason").value = "";
+  $("#consentRetireConfirmVersion").value = "";
+}
+
+async function submitConsentRetire(event) {
+  event.preventDefault();
+  const doc = consentRetireDoc;
+  if (!doc) return;
+  const reason = $("#consentRetireReason").value.trim();
+  if (!reason) { $("#consentRetireMessage").textContent = "El motivo es obligatorio."; return; }
+  const confirmVersion = $("#consentRetireConfirmVersion").value.trim();
+  if (confirmVersion !== doc.version) { $("#consentRetireMessage").textContent = `Escribe exactamente "${doc.version}" para confirmar.`; return; }
+
+  $("#consentRetireMessage").textContent = "";
+  const res = await privacyCall(`/fn/admin-consent/documents/${encodeURIComponent(doc.id)}/retire`, {
+    session: privacyFlow.token,
+    body: { reason },
+  });
+  if (res.status !== 200) {
+    $("#consentRetireMessage").textContent = consentRetireErrorMessage(res.data?.error);
+    return;
+  }
+  closeConsentRetireView();
+  await loadConsentDocuments();
+}
+
+// T23.a (REQ-14): formulario de configuración del responsable y delegado. `GET /settings` (T15) acepta
+// cualquier rol de PRIVACY_ROLES; `POST /settings` (T15) exige `privacy_admin` (ADMIN_ONLY, mismo candado
+// que Publicar/Retirar). `privacy_email` no es parte de este formulario (T23.b la cambia aparte, REQ-15).
+let consentSettingsCurrent = null;
+let consentSettingsCanEdit = false;
+
+const CONSENT_SETTINGS_FIELD_IDS = [
+  "ControllerName", "ControllerAddress", "ControllerPhone", "DpoName", "DpoContact",
+  "PolicyUrl", "UnsubscribeSubject", "ResponseDays", "IpRetentionDays",
+];
+
+const CONSENT_SETTINGS_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Revisa los datos: el asunto de baja es obligatorio, el plazo de respuesta debe ser de 1 a 90 días, la URL de la Política de Privacidad debe ser válida y el plazo de conservación de IP, 0 o más.",
+  settings_unavailable: "No se pudo completar la acción: la configuración no está disponible. Actualiza e inténtalo de nuevo.",
+};
+
+function consentSettingsErrorMessage(code) {
+  return CONSENT_SETTINGS_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+function fillConsentSettingsForm(settings) {
+  $("#consentSettingsControllerName").value = settings.controller_name ?? "";
+  $("#consentSettingsControllerAddress").value = settings.controller_address ?? "";
+  $("#consentSettingsControllerPhone").value = settings.controller_phone ?? "";
+  $("#consentSettingsDpoName").value = settings.dpo_name ?? "";
+  $("#consentSettingsDpoContact").value = settings.dpo_contact ?? "";
+  $("#consentSettingsPolicyUrl").value = settings.privacy_policy_url ?? "";
+  $("#consentSettingsUnsubscribeSubject").value = settings.unsubscribe_subject ?? "";
+  $("#consentSettingsResponseDays").value = settings.response_days ?? "";
+  $("#consentSettingsIpRetentionDays").value = settings.ip_retention_days ?? "";
+  $("#consentSettingsVersion").textContent = `Versión de configuración vigente: ${settings.settings_version}.`;
+}
+
+function applyConsentSettingsEditLock() {
+  CONSENT_SETTINGS_FIELD_IDS.forEach((id) => { $(`#consentSettings${id}`).disabled = !consentSettingsCanEdit; });
+  $("#consentSettingsSaveRow").hidden = !consentSettingsCanEdit;
+}
+
+function resetConsentSettingsForm() {
+  consentSettingsCurrent = null;
+  CONSENT_SETTINGS_FIELD_IDS.forEach((id) => { $(`#consentSettings${id}`).value = ""; });
+  $("#consentSettingsMessage").textContent = "";
+  $("#consentSettingsVersion").textContent = "";
+}
+
+async function loadConsentSettings() {
+  const res = await privacyCall("/fn/admin-consent/settings", { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && res.data) {
+    consentSettingsCurrent = res.data;
+    $("#consentSettingsMessage").textContent = "";
+    fillConsentSettingsForm(consentSettingsCurrent);
+    applyConsentSettingsEditLock();
+    showConsentEmailChangeCurrent();
+    return;
+  }
+  $("#consentSettingsMessage").textContent = consentSettingsErrorMessage(res.data?.error);
+}
+
+// Un campo vacío viaja como `null`, nunca `""`: `UpdateSettingsSchema` (admin-consent/handler.ts) valida
+// esos campos con `.nullable()` y rechaza la cadena vacía.
+function emptyToNull(value) {
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+async function submitConsentSettings(event) {
+  event.preventDefault();
+  if (!consentSettingsCanEdit) return;
+
+  const unsubscribeSubject = $("#consentSettingsUnsubscribeSubject").value.trim();
+  if (!unsubscribeSubject) { $("#consentSettingsMessage").textContent = "El asunto del correo de baja es obligatorio."; return; }
+
+  const responseDays = Number($("#consentSettingsResponseDays").value);
+  if (!Number.isInteger(responseDays) || responseDays < 1 || responseDays > 90) {
+    $("#consentSettingsMessage").textContent = "El plazo de respuesta debe ser un número entero de 1 a 90 días.";
+    return;
+  }
+
+  const ipRetentionDays = Number($("#consentSettingsIpRetentionDays").value);
+  if (!Number.isInteger(ipRetentionDays) || ipRetentionDays < 0) {
+    $("#consentSettingsMessage").textContent = "El plazo de conservación de IP debe ser un número entero de 0 o más.";
+    return;
+  }
+
+  const body = {
+    controller_name: emptyToNull($("#consentSettingsControllerName").value),
+    controller_address: emptyToNull($("#consentSettingsControllerAddress").value),
+    controller_phone: emptyToNull($("#consentSettingsControllerPhone").value),
+    dpo_name: emptyToNull($("#consentSettingsDpoName").value),
+    dpo_contact: emptyToNull($("#consentSettingsDpoContact").value),
+    privacy_policy_url: emptyToNull($("#consentSettingsPolicyUrl").value),
+    unsubscribe_subject: unsubscribeSubject,
+    response_days: responseDays,
+    ip_retention_days: ipRetentionDays,
+  };
+
+  $("#consentSettingsMessage").textContent = "";
+  const res = await privacyCall("/fn/admin-consent/settings", { session: privacyFlow.token, body });
+  if (res.status !== 200) {
+    $("#consentSettingsMessage").textContent = consentSettingsErrorMessage(res.data?.error);
+    return;
+  }
+  consentSettingsCurrent = res.data;
+  fillConsentSettingsForm(consentSettingsCurrent);
+  $("#consentSettingsMessage").textContent = "Configuración guardada.";
+  void loadConsentSettingsHistory();
+}
+
+// T23.c: historial de versiones (GET /settings/history, los tres roles del módulo, solo lectura). Mismos
+// campos que `fillConsentSettingsForm` ya muestra para la vigente, más "quién" (created_by, UUID del
+// admin — el panel no tiene ningún endpoint que resuelva un UUID a un correo) y "cuándo" (created_at).
+let consentSettingsHistory = [];
+
+function renderConsentSettingsHistory() {
+  const rows = $("#consentSettingsHistoryRows");
+  if (consentSettingsHistory.length === 0) {
+    rows.innerHTML = `<tr><td colspan="6" class="muted">Sin historial todavía.</td></tr>`;
+    return;
+  }
+  rows.innerHTML = consentSettingsHistory.map((row) => `
+    <tr>
+      <td>${esc(row.settings_version)}</td>
+      <td>${esc(row.privacy_email)}</td>
+      <td>${esc(row.response_days)}</td>
+      <td>${esc(row.ip_retention_days)}</td>
+      <td>${esc(row.created_by)}</td>
+      <td>${esc(new Date(row.created_at).toLocaleString("es-EC"))}</td>
+    </tr>
+  `).join("");
+}
+
+async function loadConsentSettingsHistory() {
+  const res = await privacyCall("/fn/admin-consent/settings/history", { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && Array.isArray(res.data)) {
+    consentSettingsHistory = res.data;
+    $("#consentSettingsHistoryMessage").textContent = "";
+    renderConsentSettingsHistory();
+    return;
+  }
+  // Error: no se sabe cuántas versiones hay realmente (mismo criterio que `loadConsentDocuments`): la
+  // tabla queda vacía, sin el mensaje "Sin historial todavía", que afirmaría algo que no se sabe.
+  consentSettingsHistory = [];
+  $("#consentSettingsHistoryRows").innerHTML = "";
+  $("#consentSettingsHistoryMessage").textContent = consentSettingsErrorMessage(res.data?.error);
+}
+
+function resetConsentSettingsHistory() {
+  consentSettingsHistory = [];
+  $("#consentSettingsHistoryRows").innerHTML = "";
+  $("#consentSettingsHistoryMessage").textContent = "";
+}
+
+// T23.b (REQ-15): cambio del correo de privacidad con verificación. Sección completa oculta para
+// editor/auditor (candado en privacyVerify, no aquí); `consentSettingsCurrent.privacy_email` ya llega con
+// `GET /settings` (T23.a lo carga, solo que el formulario de esa tarea no lo muestra). El "pendiente" vive
+// solo en memoria: no hay ruta GET para recuperar una verificación ya pedida tras recargar la página.
+const CONSENT_EMAIL_CHANGE_REQUEST_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Escribe un correo válido.",
+  email_transport_not_configured: "No se pudo enviar el código: el correo saliente no está configurado.",
+  email_send_failed: "No se pudo enviar el código de verificación. Inténtalo de nuevo.",
+};
+
+const CONSENT_EMAIL_CHANGE_CONFIRM_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "El código debe tener 6 dígitos.",
+  not_found: "No hay ninguna verificación pendiente. Solicita un código nuevo.",
+  attempts_exhausted: "Se agotaron los intentos para este código. Solicita uno nuevo.",
+  code_expired: "El código venció. Solicita uno nuevo.",
+  invalid_code: "Código incorrecto. Verifica e inténtalo de nuevo.",
+};
+
+function consentEmailChangeRequestErrorMessage(code) {
+  return CONSENT_EMAIL_CHANGE_REQUEST_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+function consentEmailChangeConfirmErrorMessage(code) {
+  return CONSENT_EMAIL_CHANGE_CONFIRM_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+function showConsentEmailChangeCurrent() {
+  $("#consentEmailChangeCurrent").textContent = consentSettingsCurrent
+    ? `Correo de privacidad vigente: ${consentSettingsCurrent.privacy_email}.`
+    : "";
+}
+
+// `pending` es `{ new_email, expires_at }` o `null`; alterna entre el formulario de "nuevo correo" y el
+// de "código", y guarda el aviso de vencimiento (REQ-15: código válido 30 min).
+function applyConsentEmailChangePending(pending) {
+  $("#consentEmailChangeRequestForm").hidden = !!pending;
+  $("#consentEmailChangePending").hidden = !pending;
+  $("#consentEmailChangeCode").value = "";
+  $("#consentEmailChangePendingInfo").textContent = pending
+    ? `Código enviado a ${pending.new_email}. Vence: ${new Date(pending.expires_at).toLocaleString()}.`
+    : "";
+}
+
+function resetConsentEmailChangeForm() {
+  $("#consentEmailChangeMessage").textContent = "";
+  $("#consentEmailChangeNewEmail").value = "";
+  $("#consentEmailChangeCurrent").textContent = "";
+  applyConsentEmailChangePending(null);
+}
+
+async function requestConsentEmailChange(event) {
+  event.preventDefault();
+  if (!consentSettingsCanEdit) return;
+  const newEmail = $("#consentEmailChangeNewEmail").value.trim();
+  if (!newEmail) { $("#consentEmailChangeMessage").textContent = "Escribe el nuevo correo de privacidad."; return; }
+
+  $("#consentEmailChangeMessage").textContent = "";
+  const res = await privacyCall("/fn/admin-consent/settings/email-change", {
+    session: privacyFlow.token,
+    body: { new_email: newEmail },
+  });
+  if (res.status !== 200) {
+    $("#consentEmailChangeMessage").textContent = consentEmailChangeRequestErrorMessage(res.data?.error);
+    return;
+  }
+  applyConsentEmailChangePending({ new_email: newEmail, expires_at: res.data.expires_at });
+  $("#consentEmailChangeMessage").textContent = "Código enviado. Revisa el correo nuevo e ingresa el código.";
+}
+
+async function confirmConsentEmailChange(event) {
+  event.preventDefault();
+  if (!consentSettingsCanEdit) return;
+  const code = $("#consentEmailChangeCode").value.trim();
+  if (!/^\d{6}$/.test(code)) { $("#consentEmailChangeMessage").textContent = "El código tiene 6 dígitos."; return; }
+
+  $("#consentEmailChangeMessage").textContent = "";
+  const res = await privacyCall("/fn/admin-consent/settings/email-change/confirm", {
+    session: privacyFlow.token,
+    body: { code },
+  });
+  if (res.status !== 200) {
+    $("#consentEmailChangeMessage").textContent = consentEmailChangeConfirmErrorMessage(res.data?.error);
+    return;
+  }
+  consentSettingsCurrent = res.data;
+  fillConsentSettingsForm(consentSettingsCurrent);
+  applyConsentEmailChangePending(null);
+  showConsentEmailChangeCurrent();
+  $("#consentEmailChangeMessage").textContent = "Correo de privacidad actualizado.";
+  void loadConsentSettingsHistory();
+}
+
+function cancelConsentEmailChangePending() {
+  applyConsentEmailChangePending(null);
+  $("#consentEmailChangeMessage").textContent = "";
+}
+
+// T23b.a (REQ-21 a, b, d): formulario de configuración de transporte de correo saliente. `GET/POST
+// /email-transport` (admin-consent/handler.ts) exigen `privacy_admin` (ADMIN_ONLY, mismo candado que
+// T23.b): se reutiliza `consentSettingsCanEdit`, el mismo gate exacto. El backend real (079/T12.d.1) no
+// tiene `enabled`/`reply_to` (sí los lista el modelo orientativo de REQ-21/§5): este formulario solo cubre
+// los campos que la API realmente acepta (ver nota de desviación en TASKS.md, T23b).
+let consentEmailTransportCurrent = null;
+
+const CONSENT_EMAIL_TRANSPORT_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Revisa los datos: el nombre y el correo del remitente son obligatorios, y el puerto SMTP debe ser 465 o 2525.",
+  smtp_fields_required: "En modo SMTP, el host, el puerto y el usuario son obligatorios.",
+  smtp_password_required: "Escribe la contraseña SMTP: todavía no hay ninguna guardada para reutilizar.",
+};
+
+function consentEmailTransportErrorMessage(code) {
+  return CONSENT_EMAIL_TRANSPORT_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+// Oculta/muestra los campos SMTP según el modo elegido (no cambia si no hay `select`, p. ej. si el DOM aún
+// no cargó esta sección en una página distinta de tests).
+function toggleConsentEmailTransportSmtpFields() {
+  const modeField = $("#consentEmailTransportMode");
+  if (!modeField) return;
+  $("#consentEmailTransportSmtpFields").hidden = modeField.value !== "smtp";
+}
+
+// `transport` es la fila pública (`password_set`, nunca la contraseña/ciphertext) o `null` si nunca se
+// configuró. El campo de contraseña SIEMPRE queda vacío: ni `GET` ni una respuesta de `POST` la traen.
+function fillConsentEmailTransportForm(transport) {
+  $("#consentEmailTransportMode").value = transport?.mode ?? "resend";
+  $("#consentEmailTransportFromName").value = transport?.from_name ?? "";
+  $("#consentEmailTransportFromEmail").value = transport?.from_email ?? "";
+  $("#consentEmailTransportSmtpHost").value = transport?.smtp_host ?? "";
+  $("#consentEmailTransportSmtpPort").value = transport?.smtp_port ? String(transport.smtp_port) : "465";
+  $("#consentEmailTransportSmtpUsername").value = transport?.smtp_username ?? "";
+  $("#consentEmailTransportSmtpPassword").value = "";
+  $("#consentEmailTransportVersion").textContent = transport
+    ? `Versión de transporte vigente: ${transport.transport_version}. Contraseña: ${transport.password_set ? "configurada" : "no configurada"}.`
+    : "Sin transporte configurado todavía.";
+  toggleConsentEmailTransportSmtpFields();
+  // T23b.b: el botón de correo de prueba solo tiene sentido si ya hay un transporte guardado.
+  $("#consentEmailTransportTestButton").hidden = !transport;
+}
+
+function resetConsentEmailTransportForm() {
+  consentEmailTransportCurrent = null;
+  $("#consentEmailTransportMessage").textContent = "";
+  fillConsentEmailTransportForm(null);
+  $("#consentEmailTransportVersion").textContent = "";
+  $("#consentEmailTransportTestResult").textContent = "";
+}
+
+// T23b.b (REQ-21 c): botón "Enviar correo de prueba" + último resultado, sin ruta GET para
+// recuperarlo tras recargar (solo en memoria de esta pestaña, mismo criterio que T23.b).
+const CONSENT_EMAIL_TRANSPORT_TEST_ERRORS = {
+  ...PRIVACY_ERRORS,
+  email_transport_not_configured: "No hay transporte de correo configurado todavía: guárdalo primero.",
+  rate_limited: "Demasiados correos de prueba seguidos: espera un momento antes de volver a intentarlo.",
+  rate_limit_unavailable: "No se pudo comprobar el límite de intentos. Inténtalo de nuevo en unos segundos.",
+};
+
+function consentEmailTransportTestErrorMessage(code) {
+  return CONSENT_EMAIL_TRANSPORT_TEST_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+async function sendConsentEmailTransportTest() {
+  if (!consentSettingsCanEdit || !consentEmailTransportCurrent) return;
+  const button = $("#consentEmailTransportTestButton");
+  button.disabled = true;
+  $("#consentEmailTransportTestResult").textContent = "Enviando correo de prueba…";
+  try {
+    const res = await privacyCall("/fn/admin-consent/email-transport/test", { session: privacyFlow.token });
+    const when = new Date().toLocaleString("es-EC");
+    if (res.status !== 200) {
+      $("#consentEmailTransportTestResult").textContent = `${when} — ${consentEmailTransportTestErrorMessage(res.data?.error)}`;
+      return;
+    }
+    const outcome = res.data?.success ? "correcto" : `con error (${res.data?.error_code || "desconocido"})`;
+    $("#consentEmailTransportTestResult").textContent = `${when} — resultado: ${outcome}.`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadConsentEmailTransport() {
+  const res = await privacyCall("/fn/admin-consent/email-transport", { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200) {
+    consentEmailTransportCurrent = res.data;
+    $("#consentEmailTransportMessage").textContent = "";
+    fillConsentEmailTransportForm(consentEmailTransportCurrent);
+    return;
+  }
+  $("#consentEmailTransportMessage").textContent = consentEmailTransportErrorMessage(res.data?.error);
+}
+
+async function submitConsentEmailTransport(event) {
+  event.preventDefault();
+  if (!consentSettingsCanEdit) return;
+
+  const mode = $("#consentEmailTransportMode").value;
+  const fromName = $("#consentEmailTransportFromName").value.trim();
+  const fromEmail = $("#consentEmailTransportFromEmail").value.trim();
+  if (!fromName || !fromEmail) {
+    $("#consentEmailTransportMessage").textContent = "El nombre y el correo del remitente son obligatorios.";
+    return;
+  }
+
+  const payload = { mode, from_name: fromName, from_email: fromEmail };
+  if (mode === "smtp") {
+    const host = $("#consentEmailTransportSmtpHost").value.trim();
+    const port = Number($("#consentEmailTransportSmtpPort").value);
+    const username = $("#consentEmailTransportSmtpUsername").value.trim();
+    const password = $("#consentEmailTransportSmtpPassword").value;
+    if (!host || !username) {
+      $("#consentEmailTransportMessage").textContent = "El host y el usuario SMTP son obligatorios en modo SMTP.";
+      return;
+    }
+    payload.smtp_host = host;
+    payload.smtp_port = port;
+    payload.smtp_username = username;
+    if (password) payload.smtp_password = password;
+  }
+
+  $("#consentEmailTransportMessage").textContent = "";
+  const res = await privacyCall("/fn/admin-consent/email-transport", { session: privacyFlow.token, body: payload });
+  // La contraseña nunca se queda en el formulario, haya ido bien o mal.
+  $("#consentEmailTransportSmtpPassword").value = "";
+  if (res.status !== 200) {
+    $("#consentEmailTransportMessage").textContent = consentEmailTransportErrorMessage(res.data?.error);
+    return;
+  }
+  consentEmailTransportCurrent = res.data;
+  fillConsentEmailTransportForm(consentEmailTransportCurrent);
+  $("#consentEmailTransportMessage").textContent = "Transporte de correo guardado.";
+  void loadConsentEmailTransportHistory();
+}
+
+// T23b.d (REQ-21 b): historial de versiones de transporte (GET /email-transport/history, ADMIN_ONLY,
+// solo lectura). Mismo patrón que `consentSettingsHistory` (T23.c), sin la contraseña ni su ciphertext:
+// solo "configurada/no configurada" (`password_set`), igual que el formulario de T23b.a.
+let consentEmailTransportHistory = [];
+
+function renderConsentEmailTransportHistory() {
+  const rows = $("#consentEmailTransportHistoryRows");
+  if (consentEmailTransportHistory.length === 0) {
+    rows.innerHTML = `<tr><td colspan="6" class="muted">Sin historial todavía.</td></tr>`;
+    return;
+  }
+  rows.innerHTML = consentEmailTransportHistory.map((row) => `
+    <tr>
+      <td>${esc(row.transport_version)}</td>
+      <td>${esc(row.mode)}</td>
+      <td>${esc(row.from_name)} &lt;${esc(row.from_email)}&gt;</td>
+      <td>${row.password_set ? "Configurada" : "No configurada"}</td>
+      <td>${esc(row.created_by)}</td>
+      <td>${esc(new Date(row.created_at).toLocaleString("es-EC"))}</td>
+    </tr>
+  `).join("");
+}
+
+async function loadConsentEmailTransportHistory() {
+  if (!consentSettingsCanEdit) return;
+  const res = await privacyCall("/fn/admin-consent/email-transport/history", { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && Array.isArray(res.data)) {
+    consentEmailTransportHistory = res.data;
+    $("#consentEmailTransportHistoryMessage").textContent = "";
+    renderConsentEmailTransportHistory();
+    return;
+  }
+  // Error: no se sabe cuántas versiones hay realmente (mismo criterio que `loadConsentSettingsHistory`):
+  // la tabla queda vacía, sin el mensaje "Sin historial todavía", que afirmaría algo que no se sabe.
+  consentEmailTransportHistory = [];
+  $("#consentEmailTransportHistoryRows").innerHTML = "";
+  $("#consentEmailTransportHistoryMessage").textContent = consentEmailTransportErrorMessage(res.data?.error);
+}
+
+function resetConsentEmailTransportHistory() {
+  consentEmailTransportHistory = [];
+  $("#consentEmailTransportHistoryRows").innerHTML = "";
+  $("#consentEmailTransportHistoryMessage").textContent = "";
+}
+
+// T23b.c (REQ-21 f): banner "Correo no configurado / con errores" + reenviar avisos pendientes
+// (`email_outbox`, 079). `GET/POST /email-outbox` exigen `privacy_admin` (ADMIN_ONLY, mismo candado
+// que `#consentEmailTransport`): se reutiliza `consentSettingsCanEdit`.
+const CONSENT_EMAIL_OUTBOX_ERRORS = {
+  ...PRIVACY_ERRORS,
+  email_transport_not_configured: "No hay transporte de correo configurado todavía: guárdalo primero.",
+};
+
+function consentEmailOutboxErrorMessage(code) {
+  return CONSENT_EMAIL_OUTBOX_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+function fillConsentEmailOutboxBanner(count) {
+  $("#consentEmailOutboxBanner").hidden = count === 0;
+  $("#consentEmailOutboxCount").textContent = count === 1
+    ? "1 aviso pendiente de enviar."
+    : `${count} avisos pendientes de enviar.`;
+}
+
+function resetConsentEmailOutboxBanner() {
+  $("#consentEmailOutboxBanner").hidden = true;
+  $("#consentEmailOutboxCount").textContent = "";
+  $("#consentEmailOutboxMessage").textContent = "";
+}
+
+async function loadConsentEmailOutbox() {
+  if (!consentSettingsCanEdit) return;
+  const res = await privacyCall("/fn/admin-consent/email-outbox", { session: privacyFlow.token, method: "GET" });
+  if (res.status !== 200) return;
+  fillConsentEmailOutboxBanner(res.data?.count ?? 0);
+}
+
+async function resendConsentEmailOutbox() {
+  if (!consentSettingsCanEdit) return;
+  const button = $("#consentEmailOutboxResendButton");
+  button.disabled = true;
+  $("#consentEmailOutboxMessage").textContent = "Reenviando…";
+  try {
+    const res = await privacyCall("/fn/admin-consent/email-outbox/resend", { session: privacyFlow.token });
+    if (res.status !== 200) {
+      $("#consentEmailOutboxMessage").textContent = consentEmailOutboxErrorMessage(res.data?.error);
+      return;
+    }
+    const { attempted = 0, sent = 0, skipped = 0, failed = 0 } = res.data || {};
+    $("#consentEmailOutboxMessage").textContent = `Reenviados ${sent} de ${attempted} (fallidos: ${failed}, omitidos: ${skipped}).`;
+    await loadConsentEmailOutbox();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// T24.a (REQ-16): bitácora administrativa. Los tres roles del módulo la ven (mismo candado que
+// `GET /audit-log`/`GET /audit-log/export.csv`, PRIVACY_ROLES): a diferencia de `#consentEmailTransport`,
+// aquí no hace falta ninguna bandera `consentXCanEdit` para ocultar la sección completa.
+const CONSENT_AUDIT_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Revisa los filtros: hay un valor que no se reconoce (fecha, ID de actor o acción).",
+  reason_required: "El motivo es obligatorio para exportar.",
+};
+
+function consentAuditErrorMessage(code) {
+  return CONSENT_AUDIT_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+let consentAuditFilter = { from: "", to: "", actor_id: "", action: "" };
+const CONSENT_AUDIT_LIMIT = 50;
+let consentAuditOffset = 0;
+let consentAuditTotal = 0;
+let consentAuditItems = [];
+
+// Mismos nombres que `AuditLogFilter`/`AuditLogQuerySchema` (admin-consent/handler.ts): `from`/`to` solo
+// llevan fecha (sin hora, sin ":") porque el proxy del panel (`PRIVACY_FN_RE`, server.js) no admitía
+// percent-encoding en el query hasta T24.a — con `encodeURIComponent` ya sí, pero los campos de fecha
+// usan `type="date"` igual (sin hora) por simplicidad, no por esa restricción.
+function buildConsentAuditQuery(extra = {}) {
+  const params = { ...consentAuditFilter, ...extra };
+  const parts = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    parts.push(`${key}=${encodeURIComponent(value)}`);
+  }
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+function renderConsentAuditRows() {
+  const rows = $("#consentAuditRows");
+  if (consentAuditItems.length === 0) {
+    rows.innerHTML = `<tr><td colspan="7" class="muted">Sin entradas para los filtros seleccionados.</td></tr>`;
+  } else {
+    rows.innerHTML = consentAuditItems.map((row) => `
+      <tr>
+        <td>${esc(new Date(row.created_at).toLocaleString("es-EC"))}</td>
+        <td>${esc(row.actor_id || "—")}</td>
+        <td>${esc(row.actor_role)}</td>
+        <td>${esc(row.action)}</td>
+        <td>${esc(row.entity)}${row.entity_id ? ` (${esc(row.entity_id)})` : ""}</td>
+        <td>${row.reason ? esc(row.reason) : "—"}</td>
+        <td><button type="button" class="btn secondary small" data-audit-detail-id="${esc(String(row.id))}">Ver detalle</button></td>
+      </tr>
+    `).join("");
+  }
+  const from = consentAuditTotal === 0 ? 0 : consentAuditOffset + 1;
+  const to = consentAuditOffset + consentAuditItems.length;
+  $("#consentAuditPageInfo").textContent = `Mostrando ${from}-${to} de ${consentAuditTotal}`;
+  $("#consentAuditPrev").disabled = consentAuditOffset === 0;
+  $("#consentAuditNext").disabled = to >= consentAuditTotal;
+}
+
+async function loadConsentAuditLog() {
+  const query = buildConsentAuditQuery({ limit: CONSENT_AUDIT_LIMIT, offset: consentAuditOffset });
+  const res = await privacyCall(`/fn/admin-consent/audit-log${query}`, { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && res.data && Array.isArray(res.data.items)) {
+    consentAuditItems = res.data.items;
+    consentAuditTotal = res.data.total || 0;
+    $("#consentAuditMessage").textContent = "";
+    renderConsentAuditRows();
+    return;
+  }
+  // Error: no se sabe cuántas entradas hay realmente, así que la tabla queda vacía (sin el mensaje "Sin
+  // entradas", que afirmaría algo que no se sabe) y solo se muestra el motivo del fallo.
+  consentAuditItems = [];
+  consentAuditTotal = 0;
+  $("#consentAuditRows").innerHTML = "";
+  $("#consentAuditPageInfo").textContent = "";
+  $("#consentAuditMessage").textContent = consentAuditErrorMessage(res.data?.error);
+}
+
+function submitConsentAuditFilter(event) {
+  event.preventDefault();
+  consentAuditFilter = {
+    from: $("#consentAuditFrom").value,
+    to: $("#consentAuditTo").value,
+    actor_id: $("#consentAuditActorId").value.trim(),
+    action: $("#consentAuditAction").value.trim(),
+  };
+  consentAuditOffset = 0;
+  void loadConsentAuditLog();
+}
+
+function clearConsentAuditFilters() {
+  $("#consentAuditFrom").value = "";
+  $("#consentAuditTo").value = "";
+  $("#consentAuditActorId").value = "";
+  $("#consentAuditAction").value = "";
+  consentAuditFilter = { from: "", to: "", actor_id: "", action: "" };
+  consentAuditOffset = 0;
+  void loadConsentAuditLog();
+}
+
+function consentAuditPrev() {
+  consentAuditOffset = Math.max(0, consentAuditOffset - CONSENT_AUDIT_LIMIT);
+  void loadConsentAuditLog();
+}
+
+function consentAuditNext() {
+  consentAuditOffset += CONSENT_AUDIT_LIMIT;
+  void loadConsentAuditLog();
+}
+
+// Diff genérico de `before`/`after` (JSONB arbitrario de `admin_audit_log`, sin una forma fija por
+// `action`/`entity`): reutiliza `diffLines` (T22.a) por cada campo presente en cualquiera de los dos
+// lados, en vez de la lista fija `CONSENT_DIFF_FIELD_ORDER` (pensada solo para `consent_documents`).
+function consentAuditFieldText(value) {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
+}
+
+// `hasBefore`/`hasAfter` distinguen "el campo no existía en ese lado" de "existía con un valor nulo":
+// sin esto, un campo nuevo (p. ej. `title` al publicar por primera vez) mostraría un lado "antes"
+// inventado ("undefined") en vez de solo el lado que de verdad cambió.
+function renderConsentAuditDiffField(field, hasBefore, before, hasAfter, after) {
+  let rows;
+  if (hasBefore && hasAfter) {
+    const ops = diffLines(consentAuditFieldText(before), consentAuditFieldText(after));
+    rows = ops.map((op) => {
+      if (op.type === "equal") return `<tr><td>${esc(op.before)}</td><td>${esc(op.after)}</td></tr>`;
+      if (op.type === "remove") return `<tr><td class="diff-removed">${esc(op.before)}</td><td></td></tr>`;
+      return `<tr><td></td><td class="diff-added">${esc(op.after)}</td></tr>`;
+    }).join("");
+  } else if (hasAfter) {
+    rows = consentAuditFieldText(after).split("\n").map((line) => `<tr><td></td><td class="diff-added">${esc(line)}</td></tr>`).join("");
+  } else {
+    rows = consentAuditFieldText(before).split("\n").map((line) => `<tr><td class="diff-removed">${esc(line)}</td><td></td></tr>`).join("");
+  }
+  return `
+    <div class="consent-diff-field">
+      <h4>${esc(field)}</h4>
+      <table class="data-table consent-diff-table">
+        <caption class="sr-only">Diferencias de ${esc(field)}</caption>
+        <thead><tr><th>Antes</th><th>Después</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderConsentAuditDiff(before, after) {
+  const container = $("#consentAuditDetailFields");
+  const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  if (isPlainObject(before) || isPlainObject(after)) {
+    const beforeObj = isPlainObject(before) ? before : {};
+    const afterObj = isPlainObject(after) ? after : {};
+    const fields = Array.from(new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)]));
+    container.innerHTML = fields.map((field) => renderConsentAuditDiffField(
+      field,
+      Object.prototype.hasOwnProperty.call(beforeObj, field), beforeObj[field],
+      Object.prototype.hasOwnProperty.call(afterObj, field), afterObj[field],
+    )).join("");
+    return;
+  }
+  if (before === null && after === null) {
+    container.innerHTML = `<p class="muted">Sin datos de antes/después para esta entrada.</p>`;
+    return;
+  }
+  container.innerHTML = renderConsentAuditDiffField("valor", before !== null, before, after !== null, after);
+}
+
+function openConsentAuditDetail(row) {
+  $("#consentAuditDetailMeta").innerHTML = `
+    <p><strong>Fecha:</strong> ${esc(new Date(row.created_at).toLocaleString("es-EC"))}</p>
+    <p><strong>Actor:</strong> ${esc(row.actor_id || "—")} (${esc(row.actor_role)})</p>
+    <p><strong>Acción:</strong> ${esc(row.action)}</p>
+    <p><strong>Entidad:</strong> ${esc(row.entity)}${row.entity_id ? ` (${esc(row.entity_id)})` : ""}</p>
+    <p><strong>Motivo:</strong> ${row.reason ? esc(row.reason) : "—"}</p>
+  `;
+  renderConsentAuditDiff(row.before ?? null, row.after ?? null);
+  $("#consentAuditDetailView").hidden = false;
+}
+
+function closeConsentAuditDetail() {
+  $("#consentAuditDetailView").hidden = true;
+  $("#consentAuditDetailMeta").innerHTML = "";
+  $("#consentAuditDetailFields").innerHTML = "";
+}
+
+function resetConsentAuditLog() {
+  consentAuditFilter = { from: "", to: "", actor_id: "", action: "" };
+  consentAuditOffset = 0;
+  consentAuditTotal = 0;
+  consentAuditItems = [];
+  $("#consentAuditFrom").value = "";
+  $("#consentAuditTo").value = "";
+  $("#consentAuditActorId").value = "";
+  $("#consentAuditAction").value = "";
+  $("#consentAuditRows").innerHTML = "";
+  $("#consentAuditPageInfo").textContent = "";
+  $("#consentAuditMessage").textContent = "";
+  $("#consentAuditExportReason").value = "";
+  $("#consentAuditExportMessage").textContent = "";
+  closeConsentAuditDetail();
+}
+
+// T16.b: exige `reason` en el query string (la exportación sale del sistema como archivo). El proxy
+// admite ahora percent-encoding en el query (ver nota de `PRIVACY_FN_RE`, server.js) para que un motivo
+// con espacios llegue a la función real.
+async function submitConsentAuditExport(event) {
+  event.preventDefault();
+  const reason = $("#consentAuditExportReason").value.trim();
+  if (!reason) {
+    $("#consentAuditExportMessage").textContent = "El motivo es obligatorio para exportar.";
+    return;
+  }
+  const query = buildConsentAuditQuery({ reason });
+  const res = await privacyCallText(`/fn/admin-consent/audit-log/export.csv${query}`, { session: privacyFlow.token });
+  if (res.status !== 200 || !res.isCsv) {
+    $("#consentAuditExportMessage").textContent = consentAuditErrorMessage(res.data?.error);
+    return;
+  }
+  const blob = new Blob([res.text], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "bitacora-consentimiento.csv";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  $("#consentAuditExportReason").value = "";
+  $("#consentAuditExportMessage").textContent = "Exportación descargada.";
+}
+
+// T24.b (REQ-17): Evidencia — búsqueda por correo/user_id (`GET /evidence`, PRIVACY_ROLES, T16.c) con
+// historial de IP enmascarada, y "Revelar IP real" (`POST /evidence/reveal-ip`, ADMIN_ONLY, T16.d.1). La
+// sección completa es visible a los tres roles (mismo candado que `#consentAuditLog`); solo el botón de
+// revelar se oculta para editor/auditor, reusando `consentSettingsCanEdit` (mismo candado ADMIN_ONLY que
+// `#consentEmailChange`/T23b.a), sin necesitar una bandera `consentEvidenceCanReveal` aparte.
+const CONSENT_EVIDENCE_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Escribe un correo o un ID de usuario (UUID) válido, nunca los dos a la vez.",
+  reason_required: "El motivo es obligatorio para revelar la IP.",
+};
+
+function consentEvidenceErrorMessage(code) {
+  return CONSENT_EVIDENCE_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+let consentEvidenceItems = [];
+// `null` hasta la primera búsqueda con éxito, o si no hay ningún usuario con ese correo/user_id (REQ-17:
+// la respuesta no distingue de forma visible "no existe" de "existe sin historial" — ver mensaje único
+// "Sin resultados…" en `renderConsentEvidenceRows`).
+let consentEvidenceUserId = null;
+// true tras "Revelar IP": `consentEvidenceItems` ya trae `ip` real (RevealedEvidenceRow), no `ip_masked`.
+let consentEvidenceRevealed = false;
+
+function renderConsentEvidenceRows() {
+  const rows = $("#consentEvidenceRows");
+  if (consentEvidenceItems.length === 0) {
+    rows.innerHTML = `<tr><td colspan="6" class="muted">Sin resultados para esa búsqueda.</td></tr>`;
+  } else {
+    rows.innerHTML = consentEvidenceItems.map((row) => `
+      <tr>
+        <td>${esc(new Date(row.server_ts).toLocaleString("es-EC"))}</td>
+        <td>${esc(row.document_version)}</td>
+        <td>${esc(row.purpose_code)}</td>
+        <td>${esc(row.decision)}</td>
+        <td>${esc(row.channel)}</td>
+        <td>${esc((consentEvidenceRevealed ? row.ip : row.ip_masked) ?? "n/d")}</td>
+      </tr>
+    `).join("");
+  }
+  $("#consentEvidenceRevealForm").hidden = !(consentSettingsCanEdit && consentEvidenceUserId && !consentEvidenceRevealed);
+  // T24.c: "Exportar expediente" no depende de "Revelar IP" (el expediente exportado lleva la IP
+  // enmascarada, igual que `GET /evidence` — ver T16.d.2); solo depende de tener un `user_id` real y del
+  // mismo candado ADMIN_ONLY que "Revelar IP".
+  $("#consentEvidenceExportForm").hidden = !(consentSettingsCanEdit && consentEvidenceUserId);
+}
+
+// Exactamente uno de correo/user_id (mismo criterio que `EvidenceSearchSchema`, admin-consent/handler.ts):
+// se comprueba en el cliente para no gastar una llamada en un 400 previsible (mismo criterio que
+// `consentPurposesValidationError`, T21.c.3).
+async function submitConsentEvidenceSearch(event) {
+  event.preventDefault();
+  const email = $("#consentEvidenceEmail").value.trim();
+  const userId = $("#consentEvidenceUserId").value.trim();
+  if (!email && !userId) {
+    $("#consentEvidenceMessage").textContent = "Escribe un correo o un ID de usuario.";
+    return;
+  }
+  if (email && userId) {
+    $("#consentEvidenceMessage").textContent = "Escribe solo uno: correo o ID de usuario.";
+    return;
+  }
+  const query = email ? `?email=${encodeURIComponent(email)}` : `?user_id=${encodeURIComponent(userId)}`;
+  const res = await privacyCall(`/fn/admin-consent/evidence${query}`, { session: privacyFlow.token, method: "GET" });
+  if (res.status !== 200 || !res.data || !Array.isArray(res.data.items)) {
+    // Error: no se sabe si el titular tiene o no historial, así que la tabla queda vacía (sin el mensaje
+    // "Sin resultados", que afirmaría algo que no se sabe) y solo se muestra el motivo del fallo — mismo
+    // criterio que `loadConsentAuditLog` (T24.a).
+    consentEvidenceItems = [];
+    consentEvidenceUserId = null;
+    consentEvidenceRevealed = false;
+    $("#consentEvidenceRows").innerHTML = "";
+    $("#consentEvidenceRevealForm").hidden = true;
+    $("#consentEvidenceExportForm").hidden = true;
+    $("#consentEvidenceExportReason").value = "";
+    $("#consentEvidenceExportMessage").textContent = "";
+    $("#consentEvidenceMessage").textContent = consentEvidenceErrorMessage(res.data?.error);
+    return;
+  }
+  consentEvidenceItems = res.data.items;
+  consentEvidenceUserId = res.data.user_id;
+  consentEvidenceRevealed = false;
+  $("#consentEvidenceMessage").textContent = "";
+  $("#consentEvidenceRevealReason").value = "";
+  $("#consentEvidenceRevealMessage").textContent = "";
+  $("#consentEvidenceExportReason").value = "";
+  $("#consentEvidenceExportMessage").textContent = "";
+  renderConsentEvidenceRows();
+}
+
+async function submitConsentEvidenceReveal(event) {
+  event.preventDefault();
+  if (!consentEvidenceUserId) return;
+  const reason = $("#consentEvidenceRevealReason").value.trim();
+  if (!reason) {
+    $("#consentEvidenceRevealMessage").textContent = "El motivo es obligatorio para revelar la IP.";
+    return;
+  }
+  const res = await privacyCall("/fn/admin-consent/evidence/reveal-ip", {
+    session: privacyFlow.token,
+    body: { user_id: consentEvidenceUserId, reason },
+  });
+  if (res.status !== 200 || !res.data || !Array.isArray(res.data.items)) {
+    $("#consentEvidenceRevealMessage").textContent = consentEvidenceErrorMessage(res.data?.error);
+    return;
+  }
+  consentEvidenceItems = res.data.items;
+  consentEvidenceRevealed = true;
+  $("#consentEvidenceRevealReason").value = "";
+  $("#consentEvidenceRevealMessage").textContent = "IP revelada.";
+  renderConsentEvidenceRows();
+}
+
+function resetConsentEvidence() {
+  consentEvidenceItems = [];
+  consentEvidenceUserId = null;
+  consentEvidenceRevealed = false;
+  $("#consentEvidenceEmail").value = "";
+  $("#consentEvidenceUserId").value = "";
+  $("#consentEvidenceMessage").textContent = "";
+  $("#consentEvidenceRows").innerHTML = "";
+  $("#consentEvidenceRevealReason").value = "";
+  $("#consentEvidenceRevealMessage").textContent = "";
+  $("#consentEvidenceRevealForm").hidden = true;
+  $("#consentEvidenceExportReason").value = "";
+  $("#consentEvidenceExportMessage").textContent = "";
+  $("#consentEvidenceExportForm").hidden = true;
+}
+
+// T24.c (REQ-17): exportar el expediente del titular en JSON o PDF (`GET /evidence/export.json|export.pdf`,
+// ADMIN_ONLY, T16.d.2). Ambas rutas devuelven el archivo como respuesta binaria (no JSON envuelto en
+// `{data}`), así que necesitan su propio helper de descarga en vez de `privacyCall` — un error HTTP de
+// estas rutas (p. ej. 400 `reason_required`) sigue llegando como JSON, nunca como el archivo, igual que
+// `privacyCallText` (T24.a) ya distingue para el CSV.
+async function privacyCallDownload(path, { session, expectedType } = {}) {
+  const headers = {};
+  if (session) headers["X-Admin-Session"] = session;
+  try {
+    const response = await fetch(`/api/privacy${path}`, { method: "GET", headers });
+    const contentType = response.headers.get("content-type") || "";
+    if (response.status === 200 && contentType.includes(expectedType)) {
+      const blob = await response.blob();
+      return { status: response.status, blob, ok: true };
+    }
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data, ok: false };
+  } catch {
+    return { status: 0, data: null, ok: false };
+  }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+async function submitConsentEvidenceExport(format) {
+  if (!consentEvidenceUserId) return;
+  const reason = $("#consentEvidenceExportReason").value.trim();
+  if (!reason) {
+    $("#consentEvidenceExportMessage").textContent = "El motivo es obligatorio para exportar el expediente.";
+    return;
+  }
+  const query = `?user_id=${encodeURIComponent(consentEvidenceUserId)}&reason=${encodeURIComponent(reason)}`;
+  const isPdf = format === "pdf";
+  const path = `/fn/admin-consent/evidence/export.${isPdf ? "pdf" : "json"}${query}`;
+  const res = await privacyCallDownload(path, { session: privacyFlow.token, expectedType: isPdf ? "application/pdf" : "application/json" });
+  if (!res.ok) {
+    $("#consentEvidenceExportMessage").textContent = consentEvidenceErrorMessage(res.data?.error);
+    return;
+  }
+  downloadBlob(res.blob, `expediente-titular.${isPdf ? "pdf" : "json"}`);
+  $("#consentEvidenceExportMessage").textContent = "Exportación descargada.";
+}
+
+// T24.d (REQ-11, REQ-16): Solicitudes de derechos. `GET /requests` (PRIVACY_ROLES, T16.e) es visible a los
+// tres roles, mismo candado que `#consentAuditLog`/`#consentEvidence`; "Cambiar estado" (`POST
+// /requests/{id}/status`, EDITOR_ROLES: privacy_editor + privacy_admin, nunca auditor) reusa
+// `consentDocsCanEdit` tal cual — es exactamente el mismo conjunto de roles que ya gatea "Crear
+// borrador"/"Editar" en T21.c.1, sin necesitar una bandera nueva.
+const CONSENT_REQUESTS_ERRORS = {
+  ...PRIVACY_ERRORS,
+  invalid_input: "Revisa el estado o los filtros: hay un valor que no se reconoce.",
+  reason_required_for_rejection: "El motivo es obligatorio para rechazar una solicitud.",
+  not_found: "La solicitud ya no existe. Actualiza el listado.",
+};
+
+function consentRequestsErrorMessage(code) {
+  return CONSENT_REQUESTS_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+let consentRequestsFilter = { status: "" };
+const CONSENT_REQUESTS_LIMIT = 50;
+let consentRequestsOffset = 0;
+let consentRequestsTotal = 0;
+let consentRequestsItems = [];
+// Caso abierto en el panel "Cambiar estado"; `null` cuando el panel está cerrado.
+let consentRequestsStatusTarget = null;
+
+function buildConsentRequestsQuery(extra = {}) {
+  const params = { ...consentRequestsFilter, ...extra };
+  const parts = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    parts.push(`${key}=${encodeURIComponent(value)}`);
+  }
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+// Mismos tres valores no nulos que `DsrSemaphore` (admin-consent/handler.ts, REQ-11); `null` (estados
+// terminales) se muestra como "—", sin badge, porque un caso cerrado no tiene presión de plazo.
+const CONSENT_REQUESTS_SEMAPHORE_LABEL = { vigente: "Vigente", por_vencer: "Por vencer (≤3 días)", vencida: "Vencida" };
+const CONSENT_REQUESTS_SEMAPHORE_BADGE = { vigente: "ai", por_vencer: "audit", vencida: "danger" };
+
+function renderConsentRequestsSemaphore(semaphore) {
+  if (!semaphore) return "—";
+  return `<span class="badge ${CONSENT_REQUESTS_SEMAPHORE_BADGE[semaphore]}">${esc(CONSENT_REQUESTS_SEMAPHORE_LABEL[semaphore])}</span>`;
+}
+
+function renderConsentRequestsRows() {
+  const rows = $("#consentRequestsRows");
+  if (consentRequestsItems.length === 0) {
+    rows.innerHTML = `<tr><td colspan="8" class="muted">Sin solicitudes para el filtro seleccionado.</td></tr>`;
+  } else {
+    rows.innerHTML = consentRequestsItems.map((row) => `
+      <tr>
+        <td>${esc(row.case_number)}</td>
+        <td>${esc(row.request_type)}</td>
+        <td>${esc(row.channel)}</td>
+        <td>${esc(row.status)}</td>
+        <td>${renderConsentRequestsSemaphore(row.semaphore)}</td>
+        <td>${esc(new Date(row.received_at).toLocaleString("es-EC"))}</td>
+        <td>${row.resolved_at ? esc(new Date(row.resolved_at).toLocaleString("es-EC")) : "—"}</td>
+        <td>${consentDocsCanEdit ? `<button type="button" class="btn secondary small" data-request-status-id="${esc(row.id)}">Cambiar estado</button>` : ""}</td>
+      </tr>
+    `).join("");
+  }
+  const from = consentRequestsTotal === 0 ? 0 : consentRequestsOffset + 1;
+  const to = consentRequestsOffset + consentRequestsItems.length;
+  $("#consentRequestsPageInfo").textContent = `Mostrando ${from}-${to} de ${consentRequestsTotal}`;
+  $("#consentRequestsPrev").disabled = consentRequestsOffset === 0;
+  $("#consentRequestsNext").disabled = to >= consentRequestsTotal;
+}
+
+async function loadConsentRequests() {
+  const query = buildConsentRequestsQuery({ limit: CONSENT_REQUESTS_LIMIT, offset: consentRequestsOffset });
+  const res = await privacyCall(`/fn/admin-consent/requests${query}`, { session: privacyFlow.token, method: "GET" });
+  if (res.status === 200 && res.data && Array.isArray(res.data.items)) {
+    consentRequestsItems = res.data.items;
+    consentRequestsTotal = res.data.total || 0;
+    $("#consentRequestsMessage").textContent = "";
+    renderConsentRequestsRows();
+    return;
+  }
+  // Error: no se sabe cuántos casos hay realmente, así que la tabla queda vacía (sin el mensaje "Sin
+  // solicitudes", que afirmaría algo que no se sabe) y solo se muestra el motivo del fallo.
+  consentRequestsItems = [];
+  consentRequestsTotal = 0;
+  $("#consentRequestsRows").innerHTML = "";
+  $("#consentRequestsPageInfo").textContent = "";
+  $("#consentRequestsMessage").textContent = consentRequestsErrorMessage(res.data?.error);
+}
+
+function submitConsentRequestsFilter(event) {
+  event.preventDefault();
+  consentRequestsFilter = { status: $("#consentRequestsStatus").value };
+  consentRequestsOffset = 0;
+  void loadConsentRequests();
+}
+
+function clearConsentRequestsFilter() {
+  $("#consentRequestsStatus").value = "";
+  consentRequestsFilter = { status: "" };
+  consentRequestsOffset = 0;
+  void loadConsentRequests();
+}
+
+function consentRequestsPrev() {
+  consentRequestsOffset = Math.max(0, consentRequestsOffset - CONSENT_REQUESTS_LIMIT);
+  void loadConsentRequests();
+}
+
+function consentRequestsNext() {
+  consentRequestsOffset += CONSENT_REQUESTS_LIMIT;
+  void loadConsentRequests();
+}
+
+function openConsentRequestsStatus(row) {
+  consentRequestsStatusTarget = row;
+  $("#consentRequestsStatusCaseNumber").textContent = row.case_number;
+  $("#consentRequestsNewStatus").value = row.status;
+  $("#consentRequestsResolutionNote").value = "";
+  $("#consentRequestsStatusReason").value = "";
+  $("#consentRequestsStatusMessage").textContent = "";
+  $("#consentRequestsStatusView").hidden = false;
+}
+
+function closeConsentRequestsStatus() {
+  consentRequestsStatusTarget = null;
+  $("#consentRequestsStatusView").hidden = true;
+  $("#consentRequestsStatusCaseNumber").textContent = "";
+  $("#consentRequestsResolutionNote").value = "";
+  $("#consentRequestsStatusReason").value = "";
+  $("#consentRequestsStatusMessage").textContent = "";
+}
+
+// `reason` solo es obligatorio al pasar a `rechazada_con_motivo` (mismo criterio que el backend,
+// `UpdateDsrStatusBodySchema`/T16.e) — validado en el cliente antes de llamar para no gastar una llamada
+// en un 400 previsible, igual que el resto de formularios con motivo obligatorio del módulo.
+async function submitConsentRequestsStatus(event) {
+  event.preventDefault();
+  if (!consentRequestsStatusTarget) return;
+  const newStatus = $("#consentRequestsNewStatus").value;
+  const resolutionNote = $("#consentRequestsResolutionNote").value.trim();
+  const reason = $("#consentRequestsStatusReason").value.trim();
+  if (newStatus === "rechazada_con_motivo" && !reason) {
+    $("#consentRequestsStatusMessage").textContent = "El motivo es obligatorio para rechazar una solicitud.";
+    return;
+  }
+  const body = { new_status: newStatus };
+  if (resolutionNote) body.resolution_note = resolutionNote;
+  if (reason) body.reason = reason;
+  const res = await privacyCall(`/fn/admin-consent/requests/${consentRequestsStatusTarget.id}/status`, {
+    session: privacyFlow.token,
+    body,
+  });
+  if (res.status !== 200) {
+    $("#consentRequestsStatusMessage").textContent = consentRequestsErrorMessage(res.data?.error);
+    return;
+  }
+  closeConsentRequestsStatus();
+  await loadConsentRequests();
+}
+
+function resetConsentRequests() {
+  consentRequestsFilter = { status: "" };
+  consentRequestsOffset = 0;
+  consentRequestsTotal = 0;
+  consentRequestsItems = [];
+  $("#consentRequestsStatus").value = "";
+  $("#consentRequestsRows").innerHTML = "";
+  $("#consentRequestsPageInfo").textContent = "";
+  $("#consentRequestsMessage").textContent = "";
+  closeConsentRequestsStatus();
+}
+
+// T24.e (REQ-18): botón "Verificar integridad" — GET /verify-chains (PRIVACY_ROLES, T16.f), solo lectura,
+// sin disparo automático (a diferencia de `#consentAuditLog`/`#consentRequests`, que cargan al entrar):
+// verificar las dos cadenas tiene un costo real en el backend (recorre `consent_records`/`admin_audit_log`
+// completas), así que solo corre cuando el admin lo pide. Visible a los tres roles, mismo candado que
+// `#consentAuditLog`/`#consentRequests`. La propia acción no deja bitácora (ver el comentario de
+// `verifyChains` en admin-consent/handler.ts: solo lectura, no expone datos personales).
+const CONSENT_VERIFY_CHAINS_ERRORS = { ...PRIVACY_ERRORS };
+
+function consentVerifyChainsErrorMessage(code) {
+  return CONSENT_VERIFY_CHAINS_ERRORS[code] || "No se pudo completar la acción. Inténtalo de nuevo.";
+}
+
+function renderConsentVerifyChainsResult(result) {
+  const line = (label, chain) => chain.broken
+    ? `${label}: cadena ROTA — primer eslabón afectado #${chain.first_broken_id}${chain.detail ? ` (${chain.detail})` : ""}`
+    : `${label}: cadena íntegra.`;
+  $("#consentVerifyChainsResult").innerHTML = `
+    <p>${esc(line("Evidencia de consentimiento", result.consent))}</p>
+    <p>${esc(line("Bitácora administrativa", result.audit))}</p>
+  `;
+}
+
+async function checkConsentVerifyChains() {
+  $("#consentVerifyChainsMessage").textContent = "";
+  $("#consentVerifyChainsResult").innerHTML = "";
+  const res = await privacyCall("/fn/admin-consent/verify-chains", { session: privacyFlow.token, method: "GET" });
+  if (res.status !== 200 || !res.data || typeof res.data.consent !== "object" || typeof res.data.audit !== "object") {
+    $("#consentVerifyChainsMessage").textContent = consentVerifyChainsErrorMessage(res.data?.error);
+    return;
+  }
+  renderConsentVerifyChainsResult(res.data);
+}
+
+function resetConsentVerifyChains() {
+  $("#consentVerifyChainsMessage").textContent = "";
+  $("#consentVerifyChainsResult").innerHTML = "";
+}
+
+async function privacyCall(path, { session, body, method = "POST" } = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (session) headers["X-Admin-Session"] = session;
+  try {
+    const response = await fetch(`/api/privacy${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data };
+  } catch {
+    return { status: 0, data: null };
+  }
+}
+
+// T24.a: igual que `privacyCall`, pero para descargas (CSV) en vez de JSON — un error HTTP de estas rutas
+// (p. ej. 400 `reason_required`) sigue llegando como JSON, nunca como CSV, así que el tipo de contenido
+// de la respuesta decide cómo leerla.
+async function privacyCallText(path, { session } = {}) {
+  const headers = {};
+  if (session) headers["X-Admin-Session"] = session;
+  try {
+    const response = await fetch(`/api/privacy${path}`, { method: "GET", headers });
+    const contentType = response.headers.get("content-type") || "";
+    if (response.status === 200 && contentType.includes("text/csv")) {
+      const text = await response.text();
+      return { status: response.status, text, isCsv: true };
+    }
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data, isCsv: false };
+  } catch {
+    return { status: 0, data: null, isCsv: false };
+  }
+}
+
+function privacyMessage(text) {
+  $("#privacyMessage").textContent = text || "";
+}
+
+function privacyShow(step) {
+  $("#privacyLoginForm").hidden = step !== "login";
+  $("#privacyCodeForm").hidden = step !== "code";
+  $("#privacyIdentity").hidden = step !== "identity";
+  $("#consentDocuments").hidden = step !== "identity";
+  $("#consentSettings").hidden = step !== "identity";
+  $("#consentAuditLog").hidden = step !== "identity";
+  $("#consentEvidence").hidden = step !== "identity";
+  $("#consentRequests").hidden = step !== "identity";
+  $("#consentVerifyChains").hidden = step !== "identity";
+  if (step !== "code") privacyClearEnroll();
+}
+
+function privacyClearEnroll() {
+  $("#privacyEnroll").hidden = true;
+  $("#privacyQr").removeAttribute("src");
+  $("#privacySecret").textContent = "";
+}
+
+function privacyReset(message = "") {
+  Object.assign(privacyFlow, { token: null, email: null, factorId: null, challengeId: null, roles: [] });
+  $("#privacyWho").textContent = "";
+  $("#privacyRoles").textContent = "";
+  $("#privacyCode").value = "";
+  consentDocs = [];
+  consentDocsCanEdit = false;
+  consentDocsCanPublish = false;
+  $("#consentDocsRows").innerHTML = "";
+  $("#consentDocsMessage").textContent = "";
+  $("#consentDraftVersion").value = "";
+  $("#consentDraftSummary").value = "";
+  closeConsentDraftEditor();
+  closeConsentDiffView();
+  closeConsentPublishView();
+  closeConsentRetireView();
+  consentSettingsCanEdit = false;
+  resetConsentSettingsForm();
+  resetConsentSettingsHistory();
+  $("#consentEmailChange").hidden = true;
+  resetConsentEmailChangeForm();
+  $("#consentEmailTransport").hidden = true;
+  resetConsentEmailTransportForm();
+  resetConsentEmailTransportHistory();
+  resetConsentEmailOutboxBanner();
+  resetConsentAuditLog();
+  resetConsentEvidence();
+  resetConsentRequests();
+  resetConsentVerifyChains();
+  privacyShow("login");
+  privacyMessage(message);
+}
+
+async function privacyChallenge() {
+  const challenge = await privacyCall(`/auth/factors/${privacyFlow.factorId}/challenge`, { session: privacyFlow.token, body: {} });
+  if (challenge.status !== 200 || !challenge.data?.id) return false;
+  privacyFlow.challengeId = challenge.data.id;
+  return true;
+}
+
+async function privacyLogin(event) {
+  event.preventDefault();
+  const email = $("#privacyEmail").value.trim();
+  const password = $("#privacyPassword").value;
+  $("#privacyPassword").value = ""; // la contraseña no se queda en el formulario
+  if (!email || !password) { privacyMessage("Escribe tu correo y tu contraseña."); return; }
+  privacyMessage("");
+
+  const login = await privacyCall("/auth/token?grant_type=password", { body: { email, password } });
+  if (login.status === 400) { privacyMessage("Correo o contraseña incorrectos."); return; }
+  if (login.status !== 200 || !login.data?.access_token) { privacyMessage("No se pudo iniciar sesión. Inténtalo de nuevo."); return; }
+  privacyFlow.token = login.data.access_token;
+  privacyFlow.email = login.data.user?.email || email;
+
+  // Un factor TOTP verificado: pedir el código. Ninguno (o solo altas abandonadas): dar de alta uno nuevo con QR.
+  const user = await privacyCall("/auth/user", { session: privacyFlow.token, method: "GET" });
+  const factor = (user.data?.factors || []).find((f) => f.factor_type === "totp" && f.status === "verified");
+  if (factor) {
+    privacyFlow.factorId = factor.id;
+  } else {
+    const enroll = await privacyCall("/auth/factors", {
+      session: privacyFlow.token,
+      body: { factor_type: "totp", friendly_name: `Panel central ${new Date().toISOString()}` },
+    });
+    const qr = enroll.data?.totp?.qr_code;
+    if (enroll.status !== 200 || !enroll.data?.id || typeof qr !== "string" || !qr.startsWith("data:image/")) {
+      privacyReset("No se pudo activar la verificación en dos pasos. Inténtalo de nuevo.");
+      return;
+    }
+    privacyFlow.factorId = enroll.data.id;
+    $("#privacyQr").src = qr;
+    $("#privacySecret").textContent = enroll.data.totp.secret || "";
+  }
+
+  if (!(await privacyChallenge())) { privacyReset("No se pudo iniciar la verificación en dos pasos. Inténtalo de nuevo."); return; }
+  privacyShow("code");
+  $("#privacyEnroll").hidden = !!factor;
+  $("#privacyCode").focus();
+}
+
+async function privacyVerify(event) {
+  event.preventDefault();
+  const code = $("#privacyCode").value.trim();
+  if (!/^\d{6}$/.test(code)) { privacyMessage("El código tiene 6 dígitos."); return; }
+  $("#privacyCode").value = "";
+
+  const verify = await privacyCall(`/auth/factors/${privacyFlow.factorId}/verify`, {
+    session: privacyFlow.token,
+    body: { challenge_id: privacyFlow.challengeId, code },
+  });
+  if (verify.status !== 200 || !verify.data?.access_token) {
+    privacyMessage("Código incorrecto o vencido. Espera al siguiente código de tu aplicación e inténtalo de nuevo.");
+    await privacyChallenge(); // un desafío nuevo para el siguiente intento
+    $("#privacyCode").focus();
+    return;
+  }
+  privacyFlow.token = verify.data.access_token; // aal2: la única sesión que el módulo acepta
+  privacyClearEnroll();
+
+  // Primera acción del módulo: admin-consent registra la sesión en la bitácora a nombre de este administrador.
+  const session = await privacyCall("/fn/admin-consent/session", { session: privacyFlow.token });
+  if (session.status !== 200) {
+    const reason = PRIVACY_ERRORS[session.data?.error] || "No se pudo verificar la sesión del módulo. Inténtalo de nuevo.";
+    await privacyLogout(reason);
+    return;
+  }
+  $("#privacyWho").textContent = privacyFlow.email;
+  privacyFlow.roles = session.data.roles || [];
+  $("#privacyRoles").textContent = privacyFlow.roles.join(", ");
+  consentDocsCanEdit = privacyFlow.roles.some((role) => role === "privacy_editor" || role === "privacy_admin");
+  consentDocsCanPublish = privacyFlow.roles.includes("privacy_admin");
+  // T23.a: mismo candado ADMIN_ONLY que `consentDocsCanPublish` (POST /settings exige `privacy_admin`).
+  consentSettingsCanEdit = privacyFlow.roles.includes("privacy_admin");
+  $("#consentDraftForm").hidden = !consentDocsCanEdit;
+  // T23.b: sección completa oculta para editor/auditor (no solo de solo lectura, a diferencia de T23.a).
+  $("#consentEmailChange").hidden = !consentSettingsCanEdit;
+  // T23b.a: mismo candado ADMIN_ONLY que T23.b (POST /email-transport exige `privacy_admin`).
+  $("#consentEmailTransport").hidden = !consentSettingsCanEdit;
+  privacyMessage("");
+  privacyShow("identity");
+  void loadConsentDocuments();
+  void loadConsentSettings();
+  void loadConsentSettingsHistory();
+  void loadConsentEmailTransport();
+  void loadConsentEmailTransportHistory();
+  void loadConsentEmailOutbox();
+  // T24.a: los tres roles del módulo ven la bitácora, a diferencia de las secciones ADMIN_ONLY de arriba.
+  void loadConsentAuditLog();
+  // T24.d: los tres roles ven el listado de solicitudes; solo editor/admin ven "Cambiar estado" (arriba).
+  void loadConsentRequests();
+}
+
+async function privacyLogout(message = "") {
+  const token = privacyFlow.token;
+  privacyReset(message);
+  if (token) await privacyCall("/auth/logout", { session: token });
+}
+
+function bindPrivacy() {
+  $("#privacyLoginForm").addEventListener("submit", privacyLogin);
+  $("#privacyCodeForm").addEventListener("submit", privacyVerify);
+  $("#privacyCancel").addEventListener("click", () => void privacyLogout());
+  $("#privacyLogout").addEventListener("click", () => void privacyLogout());
+  $("#consentDraftForm").addEventListener("submit", createConsentDraft);
+  $("#consentSettingsForm").addEventListener("submit", submitConsentSettings);
+  $("#consentEmailChangeRequestForm").addEventListener("submit", requestConsentEmailChange);
+  $("#consentEmailChangeConfirmForm").addEventListener("submit", confirmConsentEmailChange);
+  $("#consentEmailChangeCancel").addEventListener("click", cancelConsentEmailChangePending);
+  $("#consentEmailTransportForm").addEventListener("submit", submitConsentEmailTransport);
+  $("#consentEmailTransportMode").addEventListener("change", toggleConsentEmailTransportSmtpFields);
+  $("#consentEmailTransportTestButton").addEventListener("click", () => void sendConsentEmailTransportTest());
+  $("#consentEmailOutboxResendButton").addEventListener("click", () => void resendConsentEmailOutbox());
+  $("#consentEmailTransportHistoryRefresh").addEventListener("click", () => void loadConsentEmailTransportHistory());
+  $("#consentDocsRefresh").addEventListener("click", () => void loadConsentDocuments());
+  $("#consentSettingsHistoryRefresh").addEventListener("click", () => void loadConsentSettingsHistory());
+  $("#consentDocsRows").addEventListener("click", (event) => {
+    const editButton = event.target.closest("[data-edit-id]");
+    if (editButton) {
+      const doc = consentDocs.find((d) => d.id === editButton.dataset.editId);
+      if (!doc || doc.id === consentEditorDocId) return;
+      if (consentEditorIsDirty() && !window.confirm("Hay cambios sin guardar que se perderán si abres otro borrador. ¿Continuar?")) return;
+      openConsentDraftEditor(doc);
+      return;
+    }
+    const diffButton = event.target.closest("[data-diff-id]");
+    if (diffButton) {
+      const doc = consentDocs.find((d) => d.id === diffButton.dataset.diffId);
+      if (!doc) return;
+      void openConsentDiffView(doc);
+      return;
+    }
+    const publishButton = event.target.closest("[data-publish-id]");
+    if (publishButton) {
+      const doc = consentDocs.find((d) => d.id === publishButton.dataset.publishId);
+      if (!doc) return;
+      openConsentPublishView(doc);
+      return;
+    }
+    const retireButton = event.target.closest("[data-retire-id]");
+    if (retireButton) {
+      const doc = consentDocs.find((d) => d.id === retireButton.dataset.retireId);
+      if (!doc) return;
+      openConsentRetireView(doc);
+    }
+  });
+  $("#consentEditorForm").addEventListener("submit", saveConsentDraft);
+  $("#consentEditorClose").addEventListener("click", closeConsentDraftEditorWithConfirm);
+  $("#consentDiffClose").addEventListener("click", closeConsentDiffView);
+  $("#consentPublishForm").addEventListener("submit", submitConsentPublish);
+  $("#consentPublishClose").addEventListener("click", closeConsentPublishView);
+  $("#consentRetireForm").addEventListener("submit", submitConsentRetire);
+  $("#consentRetireClose").addEventListener("click", closeConsentRetireView);
+  $("#consentEditorTitle").addEventListener("input", scheduleConsentAutosave);
+  $("#consentEditorContent").addEventListener("input", scheduleConsentAutosave);
+  $("#consentPurposeAdd").addEventListener("click", () => {
+    $("#consentPurposesRows").appendChild(createConsentPurposeRow({ code: "", label: "", description: "", required: false, order: null }, false));
+    scheduleConsentAutosave();
+  });
+  $("#consentPurposesRows").addEventListener("input", scheduleConsentAutosave);
+  $("#consentPurposesRows").addEventListener("change", scheduleConsentAutosave);
+  $("#consentPurposesRows").addEventListener("click", (event) => {
+    const button = event.target.closest(".purpose-remove");
+    if (!button) return;
+    button.closest("tr").remove();
+    scheduleConsentAutosave();
+  });
+  $("#consentAuditFilterForm").addEventListener("submit", submitConsentAuditFilter);
+  $("#consentAuditClear").addEventListener("click", clearConsentAuditFilters);
+  $("#consentAuditPrev").addEventListener("click", consentAuditPrev);
+  $("#consentAuditNext").addEventListener("click", consentAuditNext);
+  $("#consentAuditRows").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-audit-detail-id]");
+    if (!button) return;
+    const row = consentAuditItems.find((r) => String(r.id) === button.dataset.auditDetailId);
+    if (!row) return;
+    openConsentAuditDetail(row);
+  });
+  $("#consentAuditDetailClose").addEventListener("click", closeConsentAuditDetail);
+  $("#consentAuditExportForm").addEventListener("submit", (event) => void submitConsentAuditExport(event));
+  $("#consentEvidenceSearchForm").addEventListener("submit", (event) => void submitConsentEvidenceSearch(event));
+  $("#consentEvidenceRevealForm").addEventListener("submit", (event) => void submitConsentEvidenceReveal(event));
+  $("#consentEvidenceExportJsonButton").addEventListener("click", () => void submitConsentEvidenceExport("json"));
+  $("#consentEvidenceExportPdfButton").addEventListener("click", () => void submitConsentEvidenceExport("pdf"));
+  $("#consentRequestsFilterForm").addEventListener("submit", submitConsentRequestsFilter);
+  $("#consentRequestsClear").addEventListener("click", clearConsentRequestsFilter);
+  $("#consentRequestsPrev").addEventListener("click", consentRequestsPrev);
+  $("#consentRequestsNext").addEventListener("click", consentRequestsNext);
+  $("#consentRequestsRows").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-request-status-id]");
+    if (!button) return;
+    const row = consentRequestsItems.find((r) => r.id === button.dataset.requestStatusId);
+    if (!row) return;
+    openConsentRequestsStatus(row);
+  });
+  $("#consentRequestsStatusForm").addEventListener("submit", (event) => void submitConsentRequestsStatus(event));
+  $("#consentRequestsStatusClose").addEventListener("click", closeConsentRequestsStatus);
+  $("#consentVerifyChainsButton").addEventListener("click", () => void checkConsentVerifyChains());
 }
 
 init();

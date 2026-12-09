@@ -32,6 +32,9 @@ type AIProvider = {
 
 type SenseiAuditResult = {
   answer: string
+  // Independent topic judgment from the AI agent. null means no AI agent ran (disabled/not
+  // configured/all providers failed), so the caller must fall back to the local keyword check.
+  is_cybersecurity: boolean | null
   auditor_provider: string
   auditor_model: string | null
   replaced: boolean
@@ -49,6 +52,7 @@ const supabase = createClient(
 const MAX_QUESTION_CHARS = 1000
 const RATE_WINDOW_MS = 10 * 60 * 1000
 const RATE_MAX_PER_WINDOW = 20
+const OUT_OF_SCOPE_ANSWER = "Puedo ayudarte con ciberseguridad, ciberdelitos, privacidad, fraudes digitales, contrasenas, MFA, phishing, ransomware, denuncias digitales y proteccion de dispositivos. Reformula tu pregunta hacia uno de esos temas y la reviso contigo."
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -69,92 +73,63 @@ serve(async (req) => {
     const { count } = await supabase.from("sensei_consultations").select("id", { count: "exact", head: true }).eq("user_id", user.id).gte("created_at", since)
     if ((count ?? 0) >= RATE_MAX_PER_WINDOW) return jsonResponse({ error: "Hiciste muchas consultas seguidas. Espera unos minutos e inténtalo de nuevo." }, 429)
 
+    // Pass 1 (local, no AI cost): cheap keyword check, used only to decide how much search work
+    // to do and as a fallback topic verdict if the AI agent is unavailable. It never short-circuits
+    // the response by itself anymore — every question reaches the AI agent in pass 2 below.
     const vocabularyAnswer = buildVocabularyAnswer(questionText)
+    const validation = validateCyberTopic(questionText)
+    const localIsCybersecurity = vocabularyAnswer ? true : validation.isCybersecurity
+    const normalizedTopic = vocabularyAnswer ? vocabularyAnswer.topic : validation.topic
+    const validationReason = vocabularyAnswer
+      ? "Pregunta de vocabulario de ciberseguridad detectada."
+      : validation.reason
+
+    let draft: DraftAnswer
     if (vocabularyAnswer) {
-      const draft: DraftAnswer = {
+      draft = {
         answer: vocabularyAnswer.answer,
         sources: [{ type: "glossary", title: vocabularyAnswer.topic }],
         matched_question_ids: [],
         used_bank: false,
         used_web: false,
       }
-      const audited = await auditSenseiAnswer(questionText, draft, {
-        isCybersecurity: true,
-        topic: vocabularyAnswer.topic,
-        reason: "Pregunta de vocabulario de ciberseguridad detectada.",
-      })
-
-      const row = await insertConsultation({
-        user_id: user?.id ?? null,
-        question_text: questionText,
-        normalized_topic: vocabularyAnswer.topic,
-        is_cybersecurity: true,
-        validation_reason: "Pregunta de vocabulario de ciberseguridad detectada.",
-        draft_answer_text: draft.answer,
-        answer_text: audited.answer,
-        answer_sources: draft.sources,
-        matched_question_ids: [],
-        used_bank: false,
-        used_web: false,
-        auditor_provider: audited.auditor_provider,
-        auditor_model: audited.auditor_model,
-        auditor_notes: audited.notes,
-        auditor_replaced_answer: audited.replaced,
-        auditor_started_at: audited.started_at,
-        auditor_finished_at: audited.finished_at,
-        auditor_timeout_ms: audited.timeout_ms,
-        status: "answered",
-      })
-
-      return jsonResponse({
-        consultation_id: row?.id,
-        is_cybersecurity: true,
-        validation_reason: "Pregunta de vocabulario de ciberseguridad detectada.",
-        answer: audited.answer,
-        sources: draft.sources,
-        ask_more_prompt: "Quieres otro ejemplo o una definicion de otro termino?",
-      })
+    } else if (validation.isCybersecurity) {
+      const matchedQuestions = await searchQuestionBank(questionText)
+      const webFindings = matchedQuestions.length >= 3 ? [] : await searchConfiguredWeb(questionText)
+      draft = buildDraftAnswer(questionText, matchedQuestions, webFindings)
+    } else {
+      // Looks off-topic by keyword, but the AI agent (pass 2) still gets the final say: a question
+      // can be cybersecurity-related in ways the keyword list does not cover.
+      draft = { answer: OUT_OF_SCOPE_ANSWER, sources: [], matched_question_ids: [], used_bank: false, used_web: false }
     }
 
-    const validation = validateCyberTopic(questionText)
+    // Pass 2 (AI agent): independently validates whether the question is really about
+    // cybersecurity, and rewrites the answer so it is concise and in plain language for someone
+    // without an IT background. Its is_cybersecurity verdict overrides pass 1 when the agent ran.
+    const audited = await auditSenseiAnswer(questionText, draft, {
+      isCybersecurity: localIsCybersecurity,
+      topic: normalizedTopic,
+      reason: validationReason,
+    })
 
-    if (!validation.isCybersecurity) {
-      const row = await insertConsultation({
-        user_id: user?.id ?? null,
-        question_text: questionText,
-        normalized_topic: validation.topic,
-        is_cybersecurity: false,
-        validation_reason: validation.reason,
-        answer_text: "Puedo ayudarte con ciberseguridad, ciberdelitos, privacidad, fraudes digitales, contrasenas, MFA, phishing, ransomware, denuncias digitales y proteccion de dispositivos. Reformula tu pregunta hacia uno de esos temas y la reviso contigo.",
-        status: "out_of_scope",
-      })
-
-      return jsonResponse({
-        consultation_id: row?.id,
-        is_cybersecurity: false,
-        validation_reason: validation.reason,
-        answer: row?.answer_text,
-        ask_more_prompt: "Necesitas consultar algo mas sobre ciberseguridad o ciberdelitos?",
-      })
-    }
-
-    const matchedQuestions = await searchQuestionBank(questionText)
-    const webFindings = matchedQuestions.length >= 3 ? [] : await searchConfiguredWeb(questionText)
-    const draft = buildDraftAnswer(questionText, matchedQuestions, webFindings)
-    const audited = await auditSenseiAnswer(questionText, draft, validation)
+    const finalIsCybersecurity = audited.is_cybersecurity ?? localIsCybersecurity
+    const finalAnswer = finalIsCybersecurity ? audited.answer : OUT_OF_SCOPE_ANSWER
+    const finalReason = audited.is_cybersecurity === null || audited.is_cybersecurity === localIsCybersecurity
+      ? validationReason
+      : `${validationReason} El agente IA (${audited.auditor_provider}) ${audited.is_cybersecurity ? "confirmo" : "descarto"} el tema de forma independiente.`
 
     const row = await insertConsultation({
       user_id: user?.id ?? null,
       question_text: questionText,
-      normalized_topic: validation.topic,
-      is_cybersecurity: true,
-      validation_reason: validation.reason,
+      normalized_topic: normalizedTopic,
+      is_cybersecurity: finalIsCybersecurity,
+      validation_reason: finalReason,
       draft_answer_text: draft.answer,
-      answer_text: audited.answer,
-      answer_sources: draft.sources,
-      matched_question_ids: draft.matched_question_ids,
-      used_bank: draft.used_bank,
-      used_web: draft.used_web,
+      answer_text: finalAnswer,
+      answer_sources: finalIsCybersecurity ? draft.sources : [],
+      matched_question_ids: finalIsCybersecurity ? draft.matched_question_ids : [],
+      used_bank: finalIsCybersecurity ? draft.used_bank : false,
+      used_web: finalIsCybersecurity ? draft.used_web : false,
       auditor_provider: audited.auditor_provider,
       auditor_model: audited.auditor_model,
       auditor_notes: audited.notes,
@@ -162,16 +137,18 @@ serve(async (req) => {
       auditor_started_at: audited.started_at,
       auditor_finished_at: audited.finished_at,
       auditor_timeout_ms: audited.timeout_ms,
-      status: "answered",
+      status: finalIsCybersecurity ? "answered" : "out_of_scope",
     })
 
     return jsonResponse({
       consultation_id: row?.id,
-      is_cybersecurity: true,
-      validation_reason: validation.reason,
-      answer: audited.answer,
-      sources: draft.sources,
-      ask_more_prompt: "Necesitas algo mas del Sensei?",
+      is_cybersecurity: finalIsCybersecurity,
+      validation_reason: finalReason,
+      answer: finalAnswer,
+      sources: finalIsCybersecurity ? draft.sources : [],
+      ask_more_prompt: finalIsCybersecurity
+        ? (vocabularyAnswer ? "Quieres otro ejemplo o una definicion de otro termino?" : "Necesitas algo mas del Sensei?")
+        : "Necesitas consultar algo mas sobre ciberseguridad o ciberdelitos?",
     })
   } catch (error) {
     console.error("ask-sensei failed:", error)
@@ -199,7 +176,8 @@ function validateCyberTopic(text: string) {
     "token", "otp", "jwt", "credencial", "credenciales", "llave digital",
     "api key", "apikey", "sesion", "cookie", "certificado digital",
   ]
-  const matched = keywords.filter((keyword) => value.includes(normalize(keyword)))
+  const valueWords = wordsOf(value)
+  const matched = keywords.filter((keyword) => fuzzyTextMatchesTerm(value, valueWords, keyword))
 
   return {
     isCybersecurity: matched.length > 0,
@@ -216,6 +194,7 @@ async function searchQuestionBank(query: string) {
     .select("id, dojo_id, question_text, answer_text, explanation, options")
     .eq("active", true)
     .eq("audit_status", "approved")
+    .order("id", { ascending: true })
     .limit(300)
 
   if (error) throw error
@@ -362,12 +341,30 @@ function detectVocabularyQuestion(value: string) {
 
   const knownTerms = [
     "doble factor", "autenticacion de dos factores", "autentificacion de dos factores",
-    "verificacion en dos pasos", "2fa", "mfa", "phishing", "ransomware", "malware",
+    "verificacion en dos pasos", "2fa", "mfa", "phishing", "ransomware", "malware", "virus",
     "smishing", "vishing", "token", "codigo temporal", "gestor de contrasenas",
     "contrasena segura", "backup", "respaldo", "cifrado", "suplantacion de identidad",
   ]
 
-  return knownTerms.find((term) => text.includes(term)) ?? null
+  const exactKnown = knownTerms.find((term) => text.includes(term))
+  if (exactKnown) return exactKnown
+
+  // Fuzzy fallback: catches typos like "maleware" for "malware" regardless of how the
+  // rest of the question is phrased (e.g. also tolerates "Qued es..." for "Qué es...").
+  // Picks the closest term overall rather than the first list match, since two different
+  // single-word terms can both be within tolerance of the same typo.
+  const textWords = wordsOf(text)
+  let closest: { term: string; distance: number } | null = null
+  for (const term of knownTerms) {
+    const termWords = wordsOf(term)
+    if (termWords.length !== 1) continue
+    for (const word of textWords) {
+      if (!isFuzzyWordMatch(word, termWords[0])) continue
+      const distance = levenshtein(word, termWords[0])
+      if (!closest || distance < closest.distance) closest = { term, distance }
+    }
+  }
+  return closest?.term ?? null
 }
 
 function cleanupVocabularyTerm(value: string) {
@@ -441,6 +438,13 @@ function glossaryDefinition(term: string) {
       example: "un archivo adjunto que instala un programa espia.",
       purpose: "robar informacion, interrumpir operaciones o abrir acceso al atacante.",
       advice: "mantén equipos actualizados y evita instalar archivos desconocidos.",
+    },
+    "virus": {
+      title: "virus informatico",
+      definition: "un programa malicioso que se esconde dentro de un archivo o programa que parece normal y se propaga cuando ese archivo se comparte, copia o ejecuta, igual que un virus biologico contagia de una persona a otra.",
+      example: "un archivo descargado, un adjunto de correo o un programa pirata que, al abrirlo, infecta tu equipo y puede dañar archivos, robar contrasenas o pasar a otros dispositivos si compartes algo infectado.",
+      purpose: "dañar archivos, robar informacion o ralentizar el equipo mientras se propaga sin que lo notes.",
+      advice: "no abras correos ni archivos de remitentes desconocidos, descarga programas solo desde tiendas o sitios oficiales, y manten el antivirus y el sistema operativo actualizados.",
     },
     "smishing": {
       title: "smishing",
@@ -545,6 +549,8 @@ async function auditSenseiAnswer(
         "Si un termino es ambiguo, responder desde el punto de vista de ciberseguridad.",
         "Si el borrador usa una respuesta base que no define el concepto, corregirlo.",
         "No responder temas fuera de ciberseguridad; indicar que debe reformularse.",
+        "Valida tu mismo, de forma independiente, si la pregunta es realmente de ciberseguridad/ciberdelito/privacidad/fraude digital; no te limites a confirmar la deteccion por palabra clave que viene en 'validation'. Devuelve is_cybersecurity:false si en realidad no lo es, aunque el borrador haya tratado de responderla.",
+        "La respuesta final (answer) debe ser concisa y en lenguaje sencillo, pensada para una persona sin conocimientos de informatica: evita jerga tecnica sin explicarla, evita listar varias preguntas del banco de contenidos tal cual, y preferentemente usa una analogia cotidiana antes que una definicion formal.",
       ],
     }
 
@@ -561,8 +567,10 @@ async function auditSenseiAnswer(
           ? parsed.answer.trim()
           : draft.answer
         const replace = Boolean(parsed.replace && answer !== draft.answer)
+        const isCybersecurity = typeof parsed.is_cybersecurity === "boolean" ? parsed.is_cybersecurity : null
         return {
           answer,
+          is_cybersecurity: isCybersecurity,
           auditor_provider: provider.provider_key,
           auditor_model: provider.model_name,
           replaced: replace,
@@ -677,6 +685,7 @@ async function callAuditProvider(
 function localAuditResult(draft: DraftAnswer, provider: string, startedAt: string, timeoutMs: number): SenseiAuditResult {
   return {
     answer: draft.answer,
+    is_cybersecurity: null,
     auditor_provider: provider,
     auditor_model: null,
     replaced: false,
@@ -751,6 +760,50 @@ function normalize(value: string) {
     .toLowerCase()
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
+}
+
+function wordsOf(value: string) {
+  return normalize(value).split(/[^a-z0-9]+/).filter(Boolean)
+}
+
+// Small edit-distance tolerance so common typos (e.g. "maleware" for "malware") still
+// match, without matching unrelated short words.
+function levenshtein(a: string, b: string) {
+  const rows = a.length + 1
+  const cols = b.length + 1
+  const dist = Array.from({ length: rows }, (_, i) => [i, ...new Array(cols - 1).fill(0)])
+  for (let j = 0; j < cols; j++) dist[0][j] = j
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      dist[i][j] = Math.min(
+        dist[i - 1][j] + 1,
+        dist[i][j - 1] + 1,
+        dist[i - 1][j - 1] + cost,
+      )
+    }
+  }
+  return dist[rows - 1][cols - 1]
+}
+
+function fuzzyMaxDistance(wordLength: number) {
+  if (wordLength <= 5) return 0
+  if (wordLength <= 8) return 1
+  return 2
+}
+
+function isFuzzyWordMatch(word: string, term: string) {
+  const maxDist = fuzzyMaxDistance(term.length)
+  if (maxDist === 0) return word === term
+  return Math.abs(word.length - term.length) <= maxDist && levenshtein(word, term) <= maxDist
+}
+
+// Single-word keywords/terms get typo tolerance; multi-word phrases keep exact substring
+// matching (fuzzy phrase matching is not worth the false-positive risk).
+function fuzzyTextMatchesTerm(normalizedText: string, textWords: string[], term: string) {
+  const termWords = wordsOf(term)
+  if (termWords.length !== 1) return normalizedText.includes(normalize(term))
+  return textWords.some((word) => isFuzzyWordMatch(word, termWords[0]))
 }
 
 function jsonResponse(payload: Record<string, unknown>, status = 200) {

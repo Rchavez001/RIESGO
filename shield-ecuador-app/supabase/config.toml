@@ -289,9 +289,11 @@ auth_token = "env(SUPABASE_AUTH_SMS_TWILIO_AUTH_TOKEN)"
 max_enrolled_factors = 10
 
 # Control MFA via App Authenticator (TOTP)
+# Enabled for the consent module (D-01): its administrators must verify a TOTP factor (aal2) — see
+# supabase/functions/_shared/auth-guard.ts. The hosted project must have App Authenticator (TOTP) enabled too.
 [auth.mfa.totp]
-enroll_enabled = false
-verify_enabled = false
+enroll_enabled = true
+verify_enabled = true
 
 # Configure MFA via Phone Messaging
 [auth.mfa.phone]
@@ -413,3 +415,22 @@ verify_jwt = false
 verify_jwt = false
 [functions.security-easm-scan]
 verify_jwt = false
+
+# Consent module (SEC-01): the gateway verifies the JWT, and the function verifies it again itself (_shared/auth-guard.ts:
+# signature against the project's JWKS, TOTP/aal2 and role from admin_roles). Explicit so it is never flipped by mistake.
+[functions.admin-consent]
+verify_jwt = true
+
+# Consent module (SEC-01): the ONE documented exception. Public, read-only — it serves the published
+# privacy notice to visitors who have no account yet (registration screen, public privacy policy page).
+# It writes nothing and reads only privacy_settings_current/consent_documents, so there is no admin
+# action to attribute (H08 does not apply) and no reason to require a JWT the caller cannot have yet.
+[functions.get-consent-notice]
+verify_jwt = false
+
+# Consent module (T19b Paso 2B, D-16): el gateway sigue verificando el JWT — este endpoint
+# necesita una sesión real, solo que ANÓNIMA (`_shared/auth-guard.ts: requireAnonymousGuest`,
+# la única excepción al rechazo de `is_anonymous` del resto del módulo). Explícito para que no
+# se desactive por error ni se confunda con get-consent-notice (que no exige token alguno).
+[functions.accept-guest-notice]
+verify_jwt = true

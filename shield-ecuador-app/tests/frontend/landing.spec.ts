@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { signedIn } from './auth-fixture'
 
 test.describe('landing /', () => {
   test.beforeEach(async ({ page }) => {
@@ -24,6 +25,14 @@ test.describe('landing /', () => {
     test.skip(!viewport || viewport.width > 700 || viewport.width > viewport.height, 'solo móvil vertical')
     const top = await page.locator('.cinema-actions .cinema-button').first().evaluate(e => e.getBoundingClientRect().top)
     // El alto real visible en Safari iOS es ~50–110px menor que el viewport emulado (barras del navegador).
+    expect(top).toBeLessThan(viewport!.height - 60)
+  })
+
+  test('el botón del video del Sensei también se ve sin hacer scroll en móvil vertical', async ({ page, viewport }) => {
+    // El titular + párrafo + botones + este botón + el aviso de abajo suman más alto que el
+    // viewport en un teléfono corto (ej. iPhone SE) si el espaciado no es lo bastante compacto.
+    test.skip(!viewport || viewport.width > 700 || viewport.width > viewport.height, 'solo móvil vertical')
+    const top = await page.locator('.cinema-sensei-video-btn').evaluate(e => e.getBoundingClientRect().top)
     expect(top).toBeLessThan(viewport!.height - 60)
   })
 
@@ -56,5 +65,31 @@ test.describe('landing /', () => {
     await page.locator('.sensei-video-stage video').evaluate((v: HTMLVideoElement) => { v.dispatchEvent(new Event('ended')) })
     await expect(page.getByRole('link', { name: /regístrate gratis/i })).toBeVisible()
     await expect(page.getByRole('link', { name: /probar sin cuenta/i }).last()).toBeVisible()
+  })
+
+  test('el video del Sensei también se ve con una cuenta ya registrada', async ({ page }) => {
+    await signedIn(page)
+    await page.goto('/')
+    await page.waitForLoadState('networkidle')
+    await expect(page.locator('.cinema-sensei-video-btn')).toBeVisible()
+  })
+
+  // T19b Paso 2B (D-12 opción B, D-16 opción A): "sin el aviso breve no se crea la sesión
+  // anónima" — probado aquí como que ningún llamado de red sale hasta que el invitado confirma.
+  test('Probar sin cuenta: muestra el aviso breve PROVISIONAL antes de crear la sesión anónima', async ({ page }) => {
+    let signupCalled = false
+    await page.route('**/auth/v1/signup', r => { signupCalled = true; return r.fulfill({ status: 200, contentType: 'application/json', body: '{}' }) })
+    await page.route('**/functions/v1/accept-guest-notice', r => r.fulfill({ status: 200, contentType: 'application/json', body: '{}' }))
+
+    await page.getByRole('link', { name: /probar sin cuenta/i }).first().click()
+    const dialog = page.getByRole('dialog', { name: /antes de continuar sin cuenta/i })
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByText(/pendiente de validación legal/i)).toBeVisible()
+    await expect(dialog.getByRole('link', { name: /leer el aviso completo de privacidad/i })).toHaveAttribute('href', '/privacidad')
+    expect(signupCalled).toBe(false)
+
+    await dialog.getByRole('button', { name: /cancelar/i }).click()
+    await expect(dialog).toBeHidden()
+    expect(signupCalled).toBe(false)
   })
 })

@@ -45,6 +45,7 @@
           <button class="nav-item" data-panel="occupations">Ocupaciones</button>
           <button class="nav-item" data-panel="ads">Propaganda</button>
           <button class="nav-item" data-panel="reports">Reportes</button>
+          <button class="nav-item" data-panel="consent">Consentimiento informado</button>
         </nav>
 
         <div class="rail-card">
@@ -1170,6 +1171,606 @@
               <thead id="reportDetailHead"><tr><th>Indicador</th><th>Total</th></tr></thead>
               <tbody id="reportDetailRows"></tbody>
             </table></div>
+          </article>
+        </section>
+
+        <!-- Consentimiento informado (T05.b, D-01): no usa el acceso compartido de la consola. Cada administrador entra con su
+             propia cuenta de Supabase Auth y un código TOTP; la sesión vive solo en memoria (ver privacy* en app.js). -->
+        <section id="consent" class="panel">
+          <div class="section-toolbar">
+            <div>
+              <span class="label">CONSENTIMIENTO INFORMADO</span>
+              <h2>Acceso individual al módulo</h2>
+              <p class="muted">Este módulo no usa el acceso compartido de la consola. Cada administrador entra con su propia cuenta y un código de verificación en dos pasos, y cada acción queda registrada a su nombre.</p>
+            </div>
+          </div>
+
+          <!-- T23b.c (REQ-21 f): banner "Correo no configurado / con errores" con el contador de avisos
+               pendientes (`email_outbox`, 079) y botón de reenvío. `GET/POST /email-outbox` exigen
+               `privacy_admin` (ADMIN_ONLY, mismo candado que `#consentEmailTransport`): solo se consulta
+               y se muestra para ese rol. -->
+          <div id="consentEmailOutboxBanner" class="tpot-demo-banner" role="alert" hidden>
+            <strong>Correo no configurado / con errores.</strong>
+            <span id="consentEmailOutboxCount"></span>
+            <button id="consentEmailOutboxResendButton" class="btn secondary small" type="button">Reenviar avisos pendientes</button>
+            <p id="consentEmailOutboxMessage" class="muted"></p>
+          </div>
+
+          <article class="card privacy-access">
+            <p id="privacyMessage" class="privacy-message" role="alert"></p>
+
+            <form id="privacyLoginForm" class="form-grid compact" novalidate>
+              <label>
+                Correo
+                <input id="privacyEmail" type="email" autocomplete="username" required />
+              </label>
+              <label>
+                Contraseña
+                <input id="privacyPassword" type="password" autocomplete="current-password" required />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Entrar</button>
+              </div>
+            </form>
+
+            <div id="privacyEnroll" class="privacy-enroll" hidden>
+              <h3>Activa la verificación en dos pasos</h3>
+              <p class="muted">Escanea el código con tu aplicación de autenticación (Google Authenticator, Microsoft Authenticator, Authy…) o escribe la clave a mano. Después, escribe el código de 6 dígitos que muestre.</p>
+              <img id="privacyQr" alt="Código QR para la aplicación de autenticación" width="180" height="180" />
+              <p>Clave: <code id="privacySecret"></code></p>
+            </div>
+
+            <form id="privacyCodeForm" class="form-grid compact" novalidate hidden>
+              <label>
+                Código de 6 dígitos
+                <input id="privacyCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Verificar</button>
+                <button id="privacyCancel" class="btn secondary" type="button">Cancelar</button>
+              </div>
+            </form>
+
+            <div id="privacyIdentity" class="privacy-identity" hidden>
+              <p>Sesión individual: <strong id="privacyWho"></strong></p>
+              <p>Roles: <span id="privacyRoles"></span></p>
+              <div class="modal-actions">
+                <button id="privacyLogout" class="btn secondary" type="button">Cerrar sesión del módulo</button>
+              </div>
+            </div>
+          </article>
+
+          <!-- T21.b (REQ-13 a, b): pestaña Versiones. Consume GET /documents (T21.a) y crea un borrador desde la
+               vigente con POST /documents (T14). Solo visible con la sesión individual del módulo ya verificada. -->
+          <article id="consentDocuments" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Versiones del aviso</h2>
+              <button id="consentDocsRefresh" class="btn secondary small" type="button">Actualizar</button>
+            </div>
+            <p id="consentDocsMessage" class="privacy-message" role="alert"></p>
+
+            <form id="consentDraftForm" class="form-grid compact" novalidate hidden>
+              <label>
+                Versión nueva
+                <input id="consentDraftVersion" type="text" placeholder="Ej. 1.1" maxlength="50" required />
+              </label>
+              <label>
+                Resumen de cambios (opcional)
+                <input id="consentDraftSummary" type="text" maxlength="2000" />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Crear borrador desde vigente</button>
+              </div>
+            </form>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Versiones del aviso de consentimiento</caption>
+                <thead><tr><th>Versión</th><th>Estado</th><th>Título</th><th>Aceptaciones</th><th>Publicado</th><th>Creado</th><th>Acciones</th></tr></thead>
+                <tbody id="consentDocsRows"></tbody>
+              </table>
+            </div>
+
+            <!-- T21.c.1 (REQ-13 b): editor de título/contenido de un borrador + vista previa (GET …/preview,
+                 T14). T21.c.2 añade autoguardado con debounce y el aviso "Cambios sin guardar". T21.c.3
+                 añade el editor de finalidades (`#consentPurposesRows`, fuera del <form> para no forzar el
+                 `.form-grid` de dos columnas, pero igual de alcance para el guardado/autoguardado): el
+                 código de una finalidad ya existente en el borrador es inmutable (campo deshabilitado);
+                 "Agregar finalidad" crea una fila con código editable hasta el primer guardado exitoso. -->
+            <div id="consentDraftEditor" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Editar borrador</h3>
+                <button id="consentEditorClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <p id="consentEditorMessage" class="privacy-message" role="alert"></p>
+              <p id="consentEditorAutosaveStatus" class="muted" role="status" aria-live="polite"></p>
+              <form id="consentEditorForm" class="form-grid compact" novalidate>
+                <label>
+                  Título
+                  <input id="consentEditorTitle" type="text" maxlength="300" required />
+                </label>
+                <label>
+                  Contenido Markdown
+                  <textarea id="consentEditorContent" rows="14" maxlength="100000" required></textarea>
+                </label>
+                <div class="modal-actions">
+                  <button class="btn primary" type="submit">Guardar cambios</button>
+                </div>
+              </form>
+              <div class="consent-purposes">
+                <div class="section-toolbar compact">
+                  <h4>Finalidades</h4>
+                  <button id="consentPurposeAdd" class="btn secondary small" type="button">Agregar finalidad</button>
+                </div>
+                <table class="data-table">
+                  <caption class="sr-only">Finalidades del borrador</caption>
+                  <thead><tr><th>Código</th><th>Etiqueta</th><th>Descripción</th><th>Obligatoria</th><th>Orden</th><th></th></tr></thead>
+                  <tbody id="consentPurposesRows"></tbody>
+                </table>
+              </div>
+              <div id="consentPreviewWarning" class="consent-preview-warning" hidden></div>
+              <pre id="consentPreview" class="consent-preview"></pre>
+            </div>
+
+            <!-- T22.a (REQ-13 c): "Comparar" un borrador contra la versión vigente (GET …/diff, T14).
+                 Diff línea a línea del contenido Markdown; antes/después para el resto de campos que
+                 cambien. Sin versión vigente o sin diferencias: mensaje explícito dentro de
+                 `#consentDiffFields`, nunca una tabla vacía. -->
+            <div id="consentDiffView" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Comparar con la versión vigente</h3>
+                <button id="consentDiffClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <p id="consentDiffMessage" class="privacy-message" role="alert"></p>
+              <div id="consentDiffFields"></div>
+            </div>
+
+            <!-- T22.b (REQ-13 d): modal de "Publicar" un borrador (POST …/publish, T14; exige
+                 `privacy_admin`, ADMIN_ONLY — más restrictivo que "Editar"/"Comparar", que también
+                 aceptan `privacy_editor`). Motivo obligatorio, casilla "Requiere reconsentimiento"
+                 (si cambia respecto al borrador, viaja antes en un PATCH propio: POST …/publish no
+                 admite ese campo en su cuerpo, solo `reason`), confirmación escribiendo la versión
+                 exacta, resumen de impacto (aceptaciones de la vigente que se retira, T21.a). -->
+            <div id="consentPublishView" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Publicar borrador</h3>
+                <button id="consentPublishClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <p id="consentPublishMessage" class="privacy-message" role="alert"></p>
+              <p id="consentPublishImpact" class="muted"></p>
+              <form id="consentPublishForm" class="form-grid compact" novalidate>
+                <label class="check-row">
+                  <input id="consentPublishRequiresReconsent" type="checkbox" />
+                  Requiere reconsentimiento de los titulares
+                </label>
+                <label>
+                  Motivo
+                  <textarea id="consentPublishReason" rows="3" maxlength="2000" required></textarea>
+                </label>
+                <label>
+                  Escribe la versión exacta para confirmar
+                  <input id="consentPublishConfirmVersion" type="text" maxlength="50" required />
+                </label>
+                <div class="modal-actions">
+                  <button class="btn danger" type="submit">Publicar</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- T22.c (REQ-13 d): "Retirar borrador" sin publicarlo (POST …/retire, T14; exige
+                 `privacy_admin`, ADMIN_ONLY — mismo candado que "Publicar"). Motivo obligatorio,
+                 confirmación escribiendo la versión exacta; sin casilla de reconsentimiento ni resumen
+                 de impacto (un borrador retirado nunca tuvo aceptaciones, a diferencia de la vigente
+                 que "Publicar" sí retira). -->
+            <div id="consentRetireView" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Retirar borrador</h3>
+                <button id="consentRetireClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <p id="consentRetireMessage" class="privacy-message" role="alert"></p>
+              <form id="consentRetireForm" class="form-grid compact" novalidate>
+                <label>
+                  Motivo
+                  <textarea id="consentRetireReason" rows="3" maxlength="2000" required></textarea>
+                </label>
+                <label>
+                  Escribe la versión exacta para confirmar
+                  <input id="consentRetireConfirmVersion" type="text" maxlength="50" required />
+                </label>
+                <div class="modal-actions">
+                  <button class="btn danger" type="submit">Retirar</button>
+                </div>
+              </form>
+            </div>
+          </article>
+
+          <!-- T23.a (REQ-14): formulario de configuración del responsable y delegado. `GET /settings`
+               (T15, cualquier rol de PRIVACY_ROLES) carga los valores vigentes; `POST /settings` (T15,
+               ADMIN_ONLY) los guarda y crea una `settings_version` nueva. `privacy_email` no viaja por
+               este formulario: cambia solo con su propio flujo de verificación (T23.b, REQ-15). Editor y
+               auditor ven los valores (campos deshabilitados, sin botón "Guardar"); solo `privacy_admin`
+               edita. -->
+          <article id="consentSettings" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Configuración del responsable y delegado</h2>
+            </div>
+            <p id="consentSettingsMessage" class="privacy-message" role="alert"></p>
+            <p id="consentSettingsVersion" class="muted"></p>
+            <form id="consentSettingsForm" class="form-grid compact" novalidate>
+              <label>
+                Responsable (nombre o razón social)
+                <input id="consentSettingsControllerName" type="text" maxlength="300" />
+              </label>
+              <label>
+                Domicilio del responsable
+                <input id="consentSettingsControllerAddress" type="text" maxlength="500" />
+              </label>
+              <label>
+                Teléfono del responsable
+                <input id="consentSettingsControllerPhone" type="text" maxlength="50" />
+              </label>
+              <label>
+                Nombre del delegado de protección de datos (DPO)
+                <input id="consentSettingsDpoName" type="text" maxlength="300" />
+              </label>
+              <label>
+                Contacto del delegado (DPO)
+                <input id="consentSettingsDpoContact" type="text" maxlength="300" />
+              </label>
+              <label>
+                URL de la Política de Privacidad
+                <input id="consentSettingsPolicyUrl" type="url" maxlength="500" />
+              </label>
+              <label>
+                Asunto del mensaje de baja
+                <input id="consentSettingsUnsubscribeSubject" type="text" maxlength="300" required />
+              </label>
+              <label>
+                Plazo de respuesta a solicitudes (días)
+                <input id="consentSettingsResponseDays" type="number" min="1" max="90" step="1" required />
+              </label>
+              <label>
+                Plazo de conservación de IP (días)
+                <input id="consentSettingsIpRetentionDays" type="number" min="0" step="1" required />
+              </label>
+              <div id="consentSettingsSaveRow" class="modal-actions">
+                <button class="btn primary" type="submit">Guardar</button>
+              </div>
+            </form>
+
+            <!-- T23.c: historial de versiones de configuración (GET /settings/history, PRIVACY_ROLES,
+                 solo lectura). Mismos campos que `GET /settings`, más "quién y cuándo" — nada nuevo que
+                 la tabla no exponga ya para la versión vigente. -->
+            <div class="section-toolbar compact">
+              <h3>Historial de versiones</h3>
+              <button id="consentSettingsHistoryRefresh" class="btn secondary small" type="button">Actualizar</button>
+            </div>
+            <p id="consentSettingsHistoryMessage" class="privacy-message" role="alert"></p>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Historial de versiones de la configuración del responsable</caption>
+                <thead><tr><th>Versión</th><th>Correo de privacidad</th><th>Plazo de respuesta (días)</th><th>Conservación de IP (días)</th><th>Creado por</th><th>Creado</th></tr></thead>
+                <tbody id="consentSettingsHistoryRows"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <!-- T23.b (REQ-15): cambio del correo de privacidad con verificación (correo nuevo → código de
+               6 dígitos válido 30 min → confirmar). `POST /settings/email-change` y
+               `POST /settings/email-change/confirm` (admin-consent/handler.ts) exigen `privacy_admin`
+               (ADMIN_ONLY, mismo candado que T23.a); la sección completa queda oculta para editor/auditor,
+               no solo de solo lectura. El estado "pendiente de verificación" vive solo en memoria de esta
+               pestaña: no hay ruta GET para recuperar una verificación pendiente tras recargar la página. -->
+          <article id="consentEmailChange" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Correo de privacidad</h2>
+            </div>
+            <p id="consentEmailChangeMessage" class="privacy-message" role="alert"></p>
+            <p id="consentEmailChangeCurrent" class="muted"></p>
+            <form id="consentEmailChangeRequestForm" class="form-grid compact" novalidate>
+              <label>
+                Nueva dirección de contacto de privacidad
+                <input id="consentEmailChangeNewEmail" type="email" maxlength="254" required />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Enviar código de verificación</button>
+              </div>
+            </form>
+            <div id="consentEmailChangePending" hidden>
+              <p id="consentEmailChangePendingInfo" class="muted"></p>
+              <form id="consentEmailChangeConfirmForm" class="form-grid compact" novalidate>
+                <label>
+                  Código de verificación (6 dígitos)
+                  <input id="consentEmailChangeCode" type="text" inputmode="numeric" pattern="\d{6}" maxlength="6" required />
+                </label>
+                <div class="modal-actions">
+                  <button class="btn primary" type="submit">Confirmar</button>
+                  <button class="btn" type="button" id="consentEmailChangeCancel">Cancelar</button>
+                </div>
+              </form>
+            </div>
+          </article>
+
+          <!-- T23b.a (REQ-21 a, b, d): formulario de configuración de transporte de correo saliente.
+               `GET /email-transport` (ADMIN_ONLY) carga la vigente (o null si nunca se configuró);
+               `POST /email-transport` (ADMIN_ONLY) crea una `transport_version` nueva. Sección completa
+               oculta para editor/auditor, mismo patrón que `#consentEmailChange`. La contraseña SMTP
+               NUNCA viaja de vuelta al navegador: `GET`/`POST` solo devuelven `password_set` (booleano);
+               el campo de contraseña del formulario queda vacío siempre (dejarlo en blanco al guardar en
+               modo smtp conserva la contraseña vigente, re-cifrada bajo la versión nueva por el backend).
+               `enabled`/`reply-to` del modelo orientativo de REQ-21/§5 no existen en el backend real (079/
+               T12.d.1, ya cerradas): este formulario solo cubre los campos que la API realmente acepta. -->
+          <article id="consentEmailTransport" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Correo saliente</h2>
+            </div>
+            <p id="consentEmailTransportMessage" class="privacy-message" role="alert"></p>
+            <p id="consentEmailTransportVersion" class="muted"></p>
+            <form id="consentEmailTransportForm" class="form-grid compact" novalidate>
+              <label>
+                Modo
+                <select id="consentEmailTransportMode">
+                  <option value="resend">Resend (integración existente)</option>
+                  <option value="smtp">SMTP</option>
+                </select>
+              </label>
+              <label>
+                Nombre del remitente
+                <input id="consentEmailTransportFromName" type="text" maxlength="300" required />
+              </label>
+              <label>
+                Dirección del remitente
+                <input id="consentEmailTransportFromEmail" type="email" maxlength="254" required />
+              </label>
+              <div id="consentEmailTransportSmtpFields" hidden>
+                <p class="muted">Supabase bloquea los puertos 25 y 587; usa 465 con SSL/TLS.</p>
+                <label>
+                  Host SMTP
+                  <input id="consentEmailTransportSmtpHost" type="text" maxlength="255" />
+                </label>
+                <label>
+                  Puerto
+                  <select id="consentEmailTransportSmtpPort">
+                    <option value="465">465 (SSL/TLS)</option>
+                    <option value="2525">2525</option>
+                  </select>
+                </label>
+                <label>
+                  Usuario SMTP
+                  <input id="consentEmailTransportSmtpUsername" type="text" maxlength="255" />
+                </label>
+                <label>
+                  Clave SMTP (dejar en blanco para conservar la actual)
+                  <input id="consentEmailTransportSmtpPassword" type="password" maxlength="500" autocomplete="new-password" />
+                </label>
+              </div>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Guardar</button>
+              </div>
+            </form>
+            <!-- T23b.b (REQ-21 c): el resultado solo vive en memoria de esta pestaña (sin ruta GET
+                 para recuperarlo tras recargar, mismo criterio que el "pendiente" de T23.b). -->
+            <div class="modal-actions compact">
+              <button id="consentEmailTransportTestButton" class="btn" type="button" hidden>Enviar correo de prueba</button>
+            </div>
+            <p id="consentEmailTransportTestResult" class="muted"></p>
+
+            <!-- T23b.d (REQ-21 b): historial de versiones de transporte (GET /email-transport/history,
+                 ADMIN_ONLY, solo lectura). Mismo patrón que el historial de T23.c, sin la contraseña ni
+                 su ciphertext — solo si quedó configurada (sí/no). -->
+            <div class="section-toolbar compact">
+              <h3>Historial de versiones</h3>
+              <button id="consentEmailTransportHistoryRefresh" class="btn secondary small" type="button">Actualizar</button>
+            </div>
+            <p id="consentEmailTransportHistoryMessage" class="privacy-message" role="alert"></p>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Historial de versiones del transporte de correo saliente</caption>
+                <thead><tr><th>Versión</th><th>Modo</th><th>Remitente</th><th>Contraseña</th><th>Creado por</th><th>Creado</th></tr></thead>
+                <tbody id="consentEmailTransportHistoryRows"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <!-- T24.a (REQ-16): bitácora administrativa (GET /audit-log, GET /audit-log/export.csv,
+               ambas PRIVACY_ROLES: los tres roles del módulo la ven, igual que T16.a/T16.b). Filtros
+               combinables, paginación, detalle con diff genérico de `before`/`after` y exportación CSV
+               con motivo obligatorio. -->
+          <article id="consentAuditLog" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Bitácora administrativa</h2>
+            </div>
+            <form id="consentAuditFilterForm" class="form-grid compact" novalidate>
+              <label>
+                Desde
+                <input id="consentAuditFrom" type="date" />
+              </label>
+              <label>
+                Hasta
+                <input id="consentAuditTo" type="date" />
+              </label>
+              <label>
+                ID de actor (UUID)
+                <input id="consentAuditActorId" type="text" maxlength="36" />
+              </label>
+              <label>
+                Acción
+                <input id="consentAuditAction" type="text" maxlength="200" />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Filtrar</button>
+                <button id="consentAuditClear" class="btn secondary" type="button">Limpiar filtros</button>
+              </div>
+            </form>
+            <p id="consentAuditMessage" class="privacy-message" role="alert"></p>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Bitácora administrativa</caption>
+                <thead><tr><th>Fecha</th><th>Actor</th><th>Rol</th><th>Acción</th><th>Entidad</th><th>Motivo</th><th></th></tr></thead>
+                <tbody id="consentAuditRows"></tbody>
+              </table>
+            </div>
+            <div class="section-toolbar compact">
+              <p id="consentAuditPageInfo" class="muted"></p>
+              <div>
+                <button id="consentAuditPrev" class="btn secondary small" type="button">Anterior</button>
+                <button id="consentAuditNext" class="btn secondary small" type="button">Siguiente</button>
+              </div>
+            </div>
+
+            <div id="consentAuditDetailView" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Detalle de la entrada</h3>
+                <button id="consentAuditDetailClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <div id="consentAuditDetailMeta"></div>
+              <div id="consentAuditDetailFields"></div>
+            </div>
+
+            <div class="section-toolbar compact">
+              <h3>Exportar CSV</h3>
+            </div>
+            <form id="consentAuditExportForm" class="form-grid compact" novalidate>
+              <label>
+                Motivo de la exportación
+                <input id="consentAuditExportReason" type="text" maxlength="2000" required />
+              </label>
+              <div class="modal-actions">
+                <button class="btn secondary" type="submit">Exportar CSV</button>
+              </div>
+            </form>
+            <p id="consentAuditExportMessage" class="muted" role="status" aria-live="polite"></p>
+          </article>
+
+          <article id="consentEvidence" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Evidencia de consentimiento</h2>
+            </div>
+            <form id="consentEvidenceSearchForm" class="form-grid compact" novalidate>
+              <label>
+                Dirección de contacto del titular
+                <input id="consentEvidenceEmail" type="email" maxlength="254" />
+              </label>
+              <label>
+                ID de usuario (UUID)
+                <input id="consentEvidenceUserId" type="text" maxlength="36" />
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Buscar</button>
+              </div>
+            </form>
+            <p id="consentEvidenceMessage" class="privacy-message" role="alert"></p>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Historial de consentimiento del titular</caption>
+                <thead><tr><th>Fecha</th><th>Versión</th><th>Finalidad</th><th>Decisión</th><th>Canal</th><th>IP</th></tr></thead>
+                <tbody id="consentEvidenceRows"></tbody>
+              </table>
+            </div>
+
+            <form id="consentEvidenceRevealForm" class="form-grid compact" novalidate hidden>
+              <label>
+                Motivo para revelar la IP real
+                <input id="consentEvidenceRevealReason" type="text" maxlength="2000" required />
+              </label>
+              <div class="modal-actions">
+                <button class="btn secondary" type="submit">Revelar IP</button>
+              </div>
+            </form>
+            <p id="consentEvidenceRevealMessage" class="muted" role="status" aria-live="polite"></p>
+
+            <div class="section-toolbar compact">
+              <h3>Exportar expediente del titular</h3>
+            </div>
+            <form id="consentEvidenceExportForm" class="form-grid compact" novalidate hidden>
+              <label>
+                Motivo de la exportación
+                <input id="consentEvidenceExportReason" type="text" maxlength="2000" required />
+              </label>
+              <div class="modal-actions">
+                <button id="consentEvidenceExportJsonButton" class="btn secondary" type="button">Exportar JSON</button>
+                <button id="consentEvidenceExportPdfButton" class="btn secondary" type="button">Exportar PDF</button>
+              </div>
+            </form>
+            <p id="consentEvidenceExportMessage" class="muted" role="status" aria-live="polite"></p>
+          </article>
+
+          <article id="consentRequests" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Solicitudes de derechos</h2>
+            </div>
+            <form id="consentRequestsFilterForm" class="form-grid compact" novalidate>
+              <label>
+                Estado
+                <select id="consentRequestsStatus">
+                  <option value="">Todos</option>
+                  <option value="recibida">Recibida</option>
+                  <option value="requiere_aclaracion">Requiere aclaración</option>
+                  <option value="en_proceso">En proceso</option>
+                  <option value="atendida">Atendida</option>
+                  <option value="rechazada_con_motivo">Rechazada con motivo</option>
+                </select>
+              </label>
+              <div class="modal-actions">
+                <button class="btn primary" type="submit">Filtrar</button>
+                <button id="consentRequestsClear" class="btn secondary" type="button">Limpiar filtro</button>
+              </div>
+            </form>
+            <p id="consentRequestsMessage" class="privacy-message" role="alert"></p>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">Solicitudes de derechos de los titulares</caption>
+                <thead><tr><th>Caso</th><th>Tipo</th><th>Canal</th><th>Estado</th><th>Plazo</th><th>Recibida</th><th>Resuelta</th><th></th></tr></thead>
+                <tbody id="consentRequestsRows"></tbody>
+              </table>
+            </div>
+            <div class="section-toolbar compact">
+              <p id="consentRequestsPageInfo" class="muted"></p>
+              <div>
+                <button id="consentRequestsPrev" class="btn secondary small" type="button">Anterior</button>
+                <button id="consentRequestsNext" class="btn secondary small" type="button">Siguiente</button>
+              </div>
+            </div>
+
+            <div id="consentRequestsStatusView" class="card" hidden>
+              <div class="section-toolbar compact">
+                <h3>Cambiar estado — <span id="consentRequestsStatusCaseNumber"></span></h3>
+                <button id="consentRequestsStatusClose" class="btn secondary small" type="button">Cerrar</button>
+              </div>
+              <form id="consentRequestsStatusForm" class="form-grid compact" novalidate>
+                <label>
+                  Nuevo estado
+                  <select id="consentRequestsNewStatus" required>
+                    <option value="recibida">Recibida</option>
+                    <option value="requiere_aclaracion">Requiere aclaración</option>
+                    <option value="en_proceso">En proceso</option>
+                    <option value="atendida">Atendida</option>
+                    <option value="rechazada_con_motivo">Rechazada con motivo</option>
+                  </select>
+                </label>
+                <label>
+                  Nota de resolución (interna, opcional)
+                  <textarea id="consentRequestsResolutionNote" maxlength="5000"></textarea>
+                </label>
+                <label>
+                  Motivo (obligatorio solo al rechazar)
+                  <input id="consentRequestsStatusReason" type="text" maxlength="2000" />
+                </label>
+                <div class="modal-actions">
+                  <button class="btn primary" type="submit">Guardar estado</button>
+                </div>
+              </form>
+              <p id="consentRequestsStatusMessage" class="muted" role="status" aria-live="polite"></p>
+            </div>
+          </article>
+
+          <article id="consentVerifyChains" class="card" hidden>
+            <div class="section-toolbar compact">
+              <h2>Verificación de integridad</h2>
+              <button id="consentVerifyChainsButton" class="btn secondary" type="button">Verificar integridad</button>
+            </div>
+            <p id="consentVerifyChainsMessage" class="privacy-message" role="alert"></p>
+            <div id="consentVerifyChainsResult" class="muted" role="status" aria-live="polite"></div>
           </article>
         </section>
       </main>

@@ -1,11 +1,12 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
+import { z } from "https://esm.sh/zod@3.23.8"
 import { checkRateLimit } from "../_shared/rate-limit.ts"
 import { logSecurityEvent } from "../_shared/security-events.ts"
 import { getClientIp } from "../_shared/client-ip.ts"
 import { encryptPii, getActiveKeyVersion, hmacLookup } from "../_shared/crypto.ts"
 import { encryptConsentColumn } from "../_shared/consent-evidence.ts"
-import { renderConsentMarkers, sha256Hex } from "../_shared/consent-render.ts"
+import { loadPublishedNotice } from "../_shared/consent-notice.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,6 +15,29 @@ const corsHeaders = {
 
 type Purpose = { code: string; label: string; description?: string; required: boolean; order?: number }
 type ConsentDecisionInput = { purpose_code?: unknown; decision?: unknown }
+
+// SEC-08: explicit schema gate on the raw body — type/shape/size only, checked before any DB or
+// business work (so garbage payloads never touch the rate-limit RPC). Fields stay optional here
+// even where they are actually required: the specific domain rules (email format, password length
+// window, valid business_type, notice-hash match, required purpose granted…) are unchanged, still
+// enforced below by validateRegistration/validateConsentNotice, and still produce the same generic
+// 400 either way — this only rejects wrong types and unreasonably large values.
+const RegisterBodySchema = z.object({
+  email: z.string().max(320).optional(),
+  password: z.string().max(1000).optional(),
+  full_name: z.string().max(1000).optional(),
+  business_type: z.string().max(200).optional(),
+  age_gate: z.unknown().optional(),
+  consent_notice: z.object({
+    document_id: z.string().max(200),
+    rendered_sha256: z.string().max(200),
+    settings_version: z.number(),
+    decisions: z.array(z.object({
+      purpose_code: z.string().max(100),
+      decision: z.string().max(50),
+    })).max(200).optional(),
+  }).nullable().optional(),
+}).passthrough() // passthrough: CLIENT_IP_SPOOF_KEYS below still needs to see stray `ip`/`client_ip` keys.
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL") ?? "",
@@ -31,6 +55,7 @@ serve(async (req) => {
 
   try {
     const body = await req.json().catch(() => ({}))
+    if (!RegisterBodySchema.safeParse(body).success) throw new Error("invalid_input")
     const email = normalizeEmail(body.email)
     const password = String(body.password ?? "")
     const fullName = normalizeText(body.full_name, 120)
@@ -71,9 +96,11 @@ serve(async (req) => {
 
     const sector = await validateRegistration({ email, password, fullName, businessType })
 
-    const { document: publishedDoc, settings } = await loadPublishedNoticeAndSettings()
+    const notice = await loadPublishedNotice(supabase)
+    const publishedDoc = notice.document
+    const settings = notice.settings
     const purposes = parsePurposes(publishedDoc.purposes)
-    const { decisions, renderedSha256 } = await validateConsentNotice(body.consent_notice, publishedDoc, settings, purposes)
+    const { decisions, renderedSha256 } = await validateConsentNotice(body.consent_notice, publishedDoc, settings, purposes, notice.renderedSha256)
 
     if (body.age_gate !== true) {
       throw new AgeGateError(settings.privacy_email)
@@ -186,8 +213,8 @@ serve(async (req) => {
     }
     console.error("secure-register-user failed:", safeError(error))
     const knownValidationErrors = [
-      "invalid_email", "invalid_password", "invalid_full_name", "invalid_business_type",
-      "missing_client_ip", "notice_not_published", "settings_unavailable", "missing_required_consent",
+      "invalid_input", "invalid_email", "invalid_password", "invalid_full_name", "invalid_business_type",
+      "missing_client_ip", "notice_not_published", "settings_unavailable", "notice_invalid", "missing_required_consent",
     ]
     if (!knownValidationErrors.includes((error as Error)?.message)) {
       await logSecurityEvent({ req, endpoint: "secure-register-user", event_type: "unhandled_exception", severity: "alta", metadata: { name: (error as Error)?.name } })
@@ -202,49 +229,29 @@ class AgeGateError extends Error {
   constructor(privacyEmail: string) { super("age_gate_failed"); this.privacyEmail = privacyEmail }
 }
 
-async function loadPublishedNoticeAndSettings() {
-  const { data: document, error: docError } = await supabase
-    .from("consent_documents")
-    .select("id, version, content_md, purposes")
-    .eq("status", "published")
-    .maybeSingle()
-  if (docError || !document) throw new Error("notice_not_published")
-
-  const { data: settings, error: settingsError } = await supabase
-    .from("privacy_settings_current")
-    .select("settings_version, controller_name, controller_address, controller_phone, privacy_email, dpo_name, dpo_contact, privacy_policy_url, response_days, response_day_type")
-    .maybeSingle()
-  if (settingsError || !settings) throw new Error("settings_unavailable")
-
-  return { document, settings }
-}
-
 function parsePurposes(raw: unknown): Purpose[] {
   if (!Array.isArray(raw)) return []
   return raw.filter((item): item is Purpose => !!item && typeof item.code === "string")
 }
 
-// Recomputes today's rendered text server-side rather than trusting the
-// client's claimed hash — a mismatch means the notice changed underneath the
-// visitor between page-load and submit (SEC: "verificar que la huella
+// `expectedHash` is today's notice rendered server-side (never the client's claimed hash): a mismatch means
+// the notice changed underneath the visitor between page-load and submit (SEC: "verificar que la huella
 // coincide con la versión vigente").
 async function validateConsentNotice(
   raw: unknown,
-  document: { id: string; version: string; content_md: string },
-  settings: { settings_version: number; [key: string]: unknown },
+  document: { id: string },
+  settings: { settings_version: number },
   purposes: Purpose[],
+  expectedHash: string,
 ): Promise<{ decisions: Array<{ purpose_code: string; decision: "granted" | "denied" }>; renderedSha256: string }> {
-  const notice = raw as { document_id?: unknown; rendered_sha256?: unknown; settings_version?: unknown; decisions?: unknown } | null
-  if (!notice || typeof notice !== "object") throw new Error("missing_required_consent")
+  const submittedNotice = raw as { document_id?: unknown; rendered_sha256?: unknown; settings_version?: unknown; decisions?: unknown } | null
+  if (!submittedNotice || typeof submittedNotice !== "object") throw new Error("missing_required_consent")
 
-  const renderedMd = renderConsentMarkers(document.content_md, settings as never)
-  const expectedHash = await sha256Hex(renderedMd)
-
-  if (notice.document_id !== document.id || notice.settings_version !== settings.settings_version || notice.rendered_sha256 !== expectedHash) {
+  if (submittedNotice.document_id !== document.id || submittedNotice.settings_version !== settings.settings_version || submittedNotice.rendered_sha256 !== expectedHash) {
     throw new NoticeChangedError()
   }
 
-  const submitted = Array.isArray(notice.decisions) ? (notice.decisions as ConsentDecisionInput[]) : []
+  const submitted = Array.isArray(submittedNotice.decisions) ? (submittedNotice.decisions as ConsentDecisionInput[]) : []
   const decisions: Array<{ purpose_code: string; decision: "granted" | "denied" }> = []
 
   for (const purpose of purposes) {
