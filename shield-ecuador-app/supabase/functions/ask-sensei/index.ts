@@ -176,7 +176,8 @@ function validateCyberTopic(text: string) {
     "token", "otp", "jwt", "credencial", "credenciales", "llave digital",
     "api key", "apikey", "sesion", "cookie", "certificado digital",
   ]
-  const matched = keywords.filter((keyword) => value.includes(normalize(keyword)))
+  const valueWords = wordsOf(value)
+  const matched = keywords.filter((keyword) => fuzzyTextMatchesTerm(value, valueWords, keyword))
 
   return {
     isCybersecurity: matched.length > 0,
@@ -345,7 +346,25 @@ function detectVocabularyQuestion(value: string) {
     "contrasena segura", "backup", "respaldo", "cifrado", "suplantacion de identidad",
   ]
 
-  return knownTerms.find((term) => text.includes(term)) ?? null
+  const exactKnown = knownTerms.find((term) => text.includes(term))
+  if (exactKnown) return exactKnown
+
+  // Fuzzy fallback: catches typos like "maleware" for "malware" regardless of how the
+  // rest of the question is phrased (e.g. also tolerates "Qued es..." for "Qué es...").
+  // Picks the closest term overall rather than the first list match, since two different
+  // single-word terms can both be within tolerance of the same typo.
+  const textWords = wordsOf(text)
+  let closest: { term: string; distance: number } | null = null
+  for (const term of knownTerms) {
+    const termWords = wordsOf(term)
+    if (termWords.length !== 1) continue
+    for (const word of textWords) {
+      if (!isFuzzyWordMatch(word, termWords[0])) continue
+      const distance = levenshtein(word, termWords[0])
+      if (!closest || distance < closest.distance) closest = { term, distance }
+    }
+  }
+  return closest?.term ?? null
 }
 
 function cleanupVocabularyTerm(value: string) {
@@ -741,6 +760,50 @@ function normalize(value: string) {
     .toLowerCase()
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
+}
+
+function wordsOf(value: string) {
+  return normalize(value).split(/[^a-z0-9]+/).filter(Boolean)
+}
+
+// Small edit-distance tolerance so common typos (e.g. "maleware" for "malware") still
+// match, without matching unrelated short words.
+function levenshtein(a: string, b: string) {
+  const rows = a.length + 1
+  const cols = b.length + 1
+  const dist = Array.from({ length: rows }, (_, i) => [i, ...new Array(cols - 1).fill(0)])
+  for (let j = 0; j < cols; j++) dist[0][j] = j
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      dist[i][j] = Math.min(
+        dist[i - 1][j] + 1,
+        dist[i][j - 1] + 1,
+        dist[i - 1][j - 1] + cost,
+      )
+    }
+  }
+  return dist[rows - 1][cols - 1]
+}
+
+function fuzzyMaxDistance(wordLength: number) {
+  if (wordLength <= 5) return 0
+  if (wordLength <= 8) return 1
+  return 2
+}
+
+function isFuzzyWordMatch(word: string, term: string) {
+  const maxDist = fuzzyMaxDistance(term.length)
+  if (maxDist === 0) return word === term
+  return Math.abs(word.length - term.length) <= maxDist && levenshtein(word, term) <= maxDist
+}
+
+// Single-word keywords/terms get typo tolerance; multi-word phrases keep exact substring
+// matching (fuzzy phrase matching is not worth the false-positive risk).
+function fuzzyTextMatchesTerm(normalizedText: string, textWords: string[], term: string) {
+  const termWords = wordsOf(term)
+  if (termWords.length !== 1) return normalizedText.includes(normalize(term))
+  return textWords.some((word) => isFuzzyWordMatch(word, termWords[0]))
 }
 
 function jsonResponse(payload: Record<string, unknown>, status = 200) {
